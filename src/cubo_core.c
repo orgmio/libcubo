@@ -283,7 +283,7 @@ static void cubo_enter_cruise(struct cubo_state *c, cubo_u32 cwnd, cubo_u32 mss)
 	c->mode = CUBO_CRUISE;
 	c->epoch_start_ms = 0;
 	c->ack_cnt = 0;
-	c->cnt = 0;
+	c->probe_rtt_min_us = 0;
 	c->tcp_cwnd = anchor;
 	if (c->last_max_cwnd < anchor)
 		c->last_max_cwnd = anchor;
@@ -374,7 +374,8 @@ static void cubo_update_min_rtt(struct cubo_state *c,
 		 * If min_rtt expired and current RTT is already near the old min,
 		 * gently refresh the filter without disrupting CRUISE throughput.
 		 */
-		if (expired && rtt <= ((c->min_rtt_us * 5U) / 4U)) {
+		if (c->mode != CUBO_PROBE_RTT &&
+		    expired && rtt <= ((c->min_rtt_us * 5U) / 4U)) {
 			c->min_rtt_us = rtt;
 			c->min_rtt_stamp_ms = now_ms;
 			return;
@@ -396,8 +397,11 @@ static void cubo_update_min_rtt(struct cubo_state *c,
 	    srtt > ((c->min_rtt_us * 5U) / 4U)) {
 		c->saved_cwnd = in->cwnd;
 		c->mode = CUBO_PROBE_RTT;
-		c->flags &= (cubo_u8)~CUBO_FLAG_PROBE_RTT_ARMED;
+		c->flags &= (cubo_u8)~(CUBO_FLAG_PROBE_RTT_ARMED |
+				       CUBO_FLAG_PROBE_RTT_DRAINED |
+				       CUBO_FLAG_PROBE_RTT_ABORTED);
 		c->probe_rtt_done_ms = now_ms + 1000U; /* Max drain wait fallback */
+		c->probe_rtt_min_us = 0U;
 	}
 }
 
@@ -494,21 +498,28 @@ static void cubo_check_probe_rtt_done(struct cubo_state *c,
 	if (c->mode != CUBO_PROBE_RTT)
 		return;
 
-	/* Abort PROBE_RTT cleanly if real loss/RTO occurs */
-	if (in->ca_state >= CUBO_CA_CWR) {
-		c->mode = CUBO_CRUISE;
-		c->epoch_start_ms = 0;
-		c->min_rtt_stamp_ms = now_ms;
-		return;
-	}
-
 	bdp = cubo_core_bdp_pkts(c, in->mss);
 	probe_target = cubo_max(4U, bdp / 2U);
+
+	if (in->packets_in_flight <= probe_target)
+		c->flags |= CUBO_FLAG_PROBE_RTT_DRAINED;
+
+	/*
+	 * Record the lowest valid RTT observed only after inflight has
+	 * drained down to probe_target so permanent path RTT increases can
+	 * safely establish a new baseline without locking onto queued delay.
+	 */
+	if ((c->flags & CUBO_FLAG_PROBE_RTT_DRAINED) && in->rs_rtt_us > 0) {
+		cubo_u32 rtt = (cubo_u32)in->rs_rtt_us;
+
+		if (c->probe_rtt_min_us == 0U || rtt < c->probe_rtt_min_us)
+			c->probe_rtt_min_us = rtt;
+	}
 
 	if (!(c->flags & CUBO_FLAG_PROBE_RTT_ARMED)) {
 		bool drain_timed_out = (cubo_s32)(now_ms - c->probe_rtt_done_ms) >= 0;
 
-		if (in->packets_in_flight <= probe_target || drain_timed_out) {
+		if ((c->flags & CUBO_FLAG_PROBE_RTT_DRAINED) || drain_timed_out) {
 			rtt_ms = in->srtt_us > 0 ? (in->srtt_us + 999U) / 1000U : 10U;
 			c->probe_rtt_done_ms = now_ms +
 				cubo_max(params->probe_rtt_duration_ms, rtt_ms);
@@ -522,10 +533,18 @@ static void cubo_check_probe_rtt_done(struct cubo_state *c,
 	}
 
 	if ((cubo_s32)(now_ms - c->probe_rtt_done_ms) >= 0) {
-		if (in->rs_rtt_us > 0 && (cubo_u32)in->rs_rtt_us < c->min_rtt_us)
+		if ((c->flags & CUBO_FLAG_PROBE_RTT_DRAINED) &&
+		    c->probe_rtt_min_us > 0U) {
+			c->min_rtt_us = c->probe_rtt_min_us;
+			c->flags |= CUBO_FLAG_HAS_RTT;
+		} else if (in->rs_rtt_us > 0 && (cubo_u32)in->rs_rtt_us < c->min_rtt_us) {
 			c->min_rtt_us = (cubo_u32)in->rs_rtt_us;
+		}
 		c->min_rtt_stamp_ms = now_ms;
 		c->mode = CUBO_CRUISE;
+		c->flags &= (cubo_u8)~(CUBO_FLAG_PROBE_RTT_ARMED |
+				       CUBO_FLAG_PROBE_RTT_DRAINED);
+		c->probe_rtt_min_us = 0U;
 		c->epoch_start_ms = 0;
 		*cwnd_inout = cubo_max(*cwnd_inout, c->saved_cwnd);
 	} else {
@@ -533,10 +552,10 @@ static void cubo_check_probe_rtt_done(struct cubo_state *c,
 	}
 }
 
-static void cubo_cubic_update(struct cubo_state *c,
-			      const struct cubo_params *params,
-			      const struct cubo_ack_in *in,
-			      cubo_u32 now_ms)
+static cubo_u32 cubo_cubic_update(struct cubo_state *c,
+				  const struct cubo_params *params,
+				  const struct cubo_ack_in *in,
+				  cubo_u32 now_ms)
 {
 	cubo_u32 cwnd = in->cwnd;
 	cubo_u32 acked = cubo_max(in->acked_sacked, 1U);
@@ -549,6 +568,7 @@ static void cubo_cubic_update(struct cubo_state *c,
 	cubo_u64 delta;
 	cubo_u32 bic_target;
 	cubo_u32 target;
+	cubo_u32 cnt;
 
 	c->ack_cnt += acked;
 
@@ -600,9 +620,9 @@ static void cubo_cubic_update(struct cubo_state *c,
 		target = cubo_max(target, bdp);
 
 	if (target > cwnd)
-		c->cnt = cubo_max(cwnd / (target - cwnd), 2U);
+		cnt = cubo_max(cwnd / (target - cwnd), 2U);
 	else
-		c->cnt = 100U * cubo_max(cwnd, 1U);
+		cnt = 100U * cubo_max(cwnd, 1U);
 
 	/* RFC 9438 TCP-friendliness: ensure Reno-equivalent minimum growth */
 	if (params->tcp_friendliness) {
@@ -614,14 +634,16 @@ static void cubo_cubic_update(struct cubo_state *c,
 		}
 		if (c->tcp_cwnd > cwnd) {
 			cubo_u32 max_cnt = cubo_max(cwnd / (c->tcp_cwnd - cwnd), 2U);
-			if (c->cnt > max_cnt)
-				c->cnt = max_cnt;
+			if (cnt > max_cnt)
+				cnt = max_cnt;
 		}
 	}
 
 	/* Soft delay brake: avoid runaway multi-100ms bufferbloat when pipe is full */
 	if (cubo_is_delay_braked(c, params, in->srtt_us))
-		c->cnt = cubo_max(c->cnt, 4U * cubo_max(cwnd, 1U));
+		cnt = cubo_max(cnt, 4U * cubo_max(cwnd, 1U));
+
+	return cnt;
 }
 
 static void cubo_advance_cwnd_cnt(cubo_u32 *cwnd, cubo_u32 *cwnd_cnt,
@@ -724,6 +746,26 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		c->next_rtt_delivered = in->delivered;
 
 	cubo_update_bw_and_round(c, in);
+
+	/*
+	 * If PROBE_RTT was aborted by loss/CWR/ECN (either via on_state_change
+	 * or directly on this ACK), exit PROBE_RTT before updating min_rtt or
+	 * handling recovery so stale saved_cwnd is never restored afterwards.
+	 */
+	if (c->flags & CUBO_FLAG_PROBE_RTT_ABORTED) {
+		c->min_rtt_stamp_ms = now_ms;
+		c->flags &= (cubo_u8)~CUBO_FLAG_PROBE_RTT_ABORTED;
+	}
+	if (c->mode == CUBO_PROBE_RTT && in->ca_state >= CUBO_CA_CWR) {
+		c->mode = CUBO_CRUISE;
+		c->flags &= (cubo_u8)~(CUBO_FLAG_PROBE_RTT_ARMED |
+				       CUBO_FLAG_PROBE_RTT_DRAINED);
+		c->probe_rtt_min_us = 0U;
+		c->saved_cwnd = cwnd;
+		c->epoch_start_ms = 0;
+		c->min_rtt_stamp_ms = now_ms;
+	}
+
 	cubo_update_min_rtt(c, params, in, now_ms);
 
 	/* Clear idle-restart marker and reset CUBIC epoch cleanly */
@@ -805,8 +847,8 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	} else {
 		/* CUBO_CRUISE: Paced CUBIC probing */
 		if (acked > 0 && in->is_cwnd_limited) {
-			cubo_cubic_update(c, params, in, now_ms);
-			cubo_advance_cwnd_cnt(&cwnd, &cwnd_cnt, acked, c->cnt);
+			cubo_u32 cnt = cubo_cubic_update(c, params, in, now_ms);
+			cubo_advance_cwnd_cnt(&cwnd, &cwnd_cnt, acked, cnt);
 		}
 	}
 
@@ -875,6 +917,15 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 void cubo_core_on_state_change(struct cubo_state *c, cubo_u8 new_state,
 			       cubo_u32 cwnd)
 {
+	if (c->mode == CUBO_PROBE_RTT && new_state >= CUBO_CA_CWR) {
+		c->mode = CUBO_CRUISE;
+		c->flags &= (cubo_u8)~(CUBO_FLAG_PROBE_RTT_ARMED |
+				       CUBO_FLAG_PROBE_RTT_DRAINED);
+		c->probe_rtt_min_us = 0U;
+		c->saved_cwnd = cwnd;
+		c->epoch_start_ms = 0;
+		c->flags |= CUBO_FLAG_PROBE_RTT_ABORTED;
+	}
 	if (new_state == CUBO_CA_LOSS) {
 		c->epoch_start_ms = 0;
 		c->saved_cwnd = cubo_max(c->saved_cwnd, cwnd);

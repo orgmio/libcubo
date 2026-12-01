@@ -67,6 +67,8 @@ enum cubo_flags {
 	CUBO_FLAG_IDLE_RESTART		= 1U << 3,
 	CUBO_FLAG_PROBE_RTT_ARMED	= 1U << 4,
 	CUBO_FLAG_CONG_REDUCED		= 1U << 5,
+	CUBO_FLAG_PROBE_RTT_DRAINED	= 1U << 6,
+	CUBO_FLAG_PROBE_RTT_ABORTED	= 1U << 7,
 };
 
 struct cubo_minmax_sample {
@@ -98,7 +100,7 @@ struct cubo_state {
 	cubo_u32 saved_cwnd;		/* Saved cwnd across PROBE_RTT/Recovery */
 	cubo_u32 tcp_cwnd;		/* Reno-friendly fallback window */
 	cubo_u32 ack_cnt;		/* ACK counter for TCP-friendliness */
-	cubo_u32 cnt;			/* Current cwnd increment divisor */
+	cubo_u32 probe_rtt_min_us;	/* Lowest valid RTT during PROBE_RTT */
 	cubo_u32 probe_rtt_done_ms;	/* Exit time for PROBE_RTT or DRAIN round */
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */

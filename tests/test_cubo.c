@@ -681,6 +681,198 @@ static void test_competes_with_cubic_flow(void)
 	       cubo_thr_sum, cubic_thr_sum);
 }
 
+static void test_probe_rtt_abort_on_loss_does_not_restore_cwnd(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u64 pace = 0ULL;
+	cubo_u32 ss;
+
+	/* Variant A: loss via ssthresh + on_state_change + on_ack */
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1020000ULL;
+	in.delivered = 172U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 172U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 10U;
+	in.srtt_us = 20000U;
+	in.mss = 1460U;
+	in.cwnd = 260U;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 180U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_cwnd_limited = 1;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	c.mode = CUBO_CRUISE;
+
+	/* Enter PROBE_RTT with saved_cwnd = 260 and arm dwell */
+	in.now_us += 11000000ULL;
+	in.rs_rtt_us = 40000;
+	in.srtt_us = 40000U;
+	in.cwnd = 260U;
+	in.packets_in_flight = 60U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
+	ASSERT_TRUE(c.saved_cwnd == 260U);
+
+	/* Packet loss strikes during PROBE_RTT -> enter RECOVERY */
+	in.cwnd = out.cwnd; /* ~86 (probe_target) */
+	ss = cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us, CUBO_CA_OPEN);
+	cubo_core_on_state_change(&c, CUBO_CA_RECOVERY, in.cwnd);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+
+	in.now_us += 40000ULL;
+	in.ssthresh = ss;
+	in.ca_state = CUBO_CA_RECOVERY;
+	in.rs_losses = 2;
+	in.packets_in_flight = 60U;
+	in.acked_sacked = 40U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(out.cwnd <= in.cwnd);
+
+	/* Recovery ends well past old probe_rtt_done_ms -> must NOT jump to 260 */
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, out.cwnd);
+	in.now_us += 300000ULL;
+	in.ca_state = CUBO_CA_OPEN;
+	in.rs_losses = 0;
+	in.cwnd = out.cwnd;
+	in.acked_sacked = 10U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(out.cwnd < 120U);
+
+	/* Variant B: direct on_ack with CUBO_CA_LOSS without prior on_state_change */
+	in.now_us += 11000000ULL;
+	in.cwnd = 260U;
+	in.packets_in_flight = 60U;
+	in.rs_rtt_us = 40000;
+	in.srtt_us = 40000U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
+
+	in.now_us += 50000ULL;
+	in.cwnd = 2U;
+	in.ssthresh = 60U;
+	in.ca_state = CUBO_CA_LOSS;
+	in.acked_sacked = 4U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(out.cwnd == 6U);
+
+	in.now_us += 300000ULL;
+	in.ca_state = CUBO_CA_OPEN;
+	in.cwnd = 60U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(out.cwnd < 120U);
+
+	printf("[PASS] test_probe_rtt_abort_on_loss_does_not_restore_cwnd\n");
+}
+
+static void test_probe_rtt_updates_baseline_on_permanent_rtt_increase(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u64 pace = 0ULL;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1020000ULL;
+	in.delivered = 172U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 172U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 10U;
+	in.srtt_us = 20000U;
+	in.mss = 1460U;
+	in.cwnd = 260U;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 180U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_cwnd_limited = 1;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	c.mode = CUBO_CRUISE;
+
+	/* Route shifts permanently from 20ms to 40ms (>10s since baseline) */
+	in.now_us += 11000000ULL;
+	in.rs_rtt_us = 70000; /* Pre-drain queued RTT sample */
+	in.srtt_us = 40000U;
+	in.cwnd = 260U;
+	in.packets_in_flight = 180U; /* Above probe_target (~86) -> NOT drained yet */
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_DRAINED) == 0);
+	ASSERT_TRUE(c.probe_rtt_min_us == 0U);
+
+	/* Pipe drains down below probe_target: 45ms sample then 40ms unloaded sample */
+	in.now_us += 40000ULL;
+	in.cwnd = out.cwnd;
+	in.packets_in_flight = 70U;
+	in.rs_rtt_us = 45000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_DRAINED) != 0);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_ARMED) != 0);
+	ASSERT_TRUE(c.probe_rtt_min_us == 45000U);
+
+	in.now_us += 100000ULL;
+	in.cwnd = out.cwnd;
+	in.rs_rtt_us = 40000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.probe_rtt_min_us == 40000U);
+
+	/* Finish 200ms dwell: baseline must promote to 40ms (40000 us) */
+	in.now_us += 150000ULL;
+	in.cwnd = out.cwnd;
+	in.rs_rtt_us = 42000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(c.min_rtt_us == 40000U);
+	ASSERT_TRUE(out.cwnd >= 260U);
+
+	/* Next 10s interval at steady 40ms must refresh timestamp without re-probing */
+	in.now_us += 11000000ULL;
+	in.cwnd = out.cwnd;
+	in.rs_rtt_us = 40000;
+	in.srtt_us = 40000U;
+	in.packets_in_flight = 300U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(c.min_rtt_us == 40000U);
+
+	/* Negative case: if inflight never drains to target, congested RTT must NOT promote */
+	in.now_us += 11000000ULL;
+	in.cwnd = 350U;
+	in.rs_rtt_us = 90000;
+	in.srtt_us = 90000U;
+	in.packets_in_flight = 320U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
+
+	in.now_us += 1100000ULL; /* Trigger drain_timed_out without draining */
+	in.cwnd = out.cwnd;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	in.now_us += 250000ULL;
+	in.cwnd = out.cwnd;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(c.min_rtt_us == 40000U);
+
+	printf("[PASS] test_probe_rtt_updates_baseline_on_permanent_rtt_increase\n");
+}
+
 int main(void)
 {
 	test_cbrt64();
@@ -690,6 +882,8 @@ int main(void)
 	test_bdp_floor_on_non_queued_loss();
 	test_delay_brake_on_deep_buffer();
 	test_probe_rtt_and_idle_restart_and_undo();
+	test_probe_rtt_abort_on_loss_does_not_restore_cwnd();
+	test_probe_rtt_updates_baseline_on_permanent_rtt_increase();
 	test_lossy_wan_throughput();
 	test_competes_with_cubic_flow();
 	printf("All libcubo tests passed!\n");
