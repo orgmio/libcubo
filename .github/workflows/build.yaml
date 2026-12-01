@@ -22,8 +22,8 @@ jobs:
         id: get_version
         shell: bash
         run: |
-          VERSION=$(grep -E "^VERSION[[:space:]]*:=" Makefile | sed -E 's/.*:=[[:space:]]*//' | tr -d '[:space:]')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          VERSION=$(sed -nE 's/^VERSION[[:space:]]*[?:]?=[[:space:]]*([^[:space:]#]+).*/\1/p' Makefile | head -n 1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Release
         uses: softprops/action-gh-release@master
