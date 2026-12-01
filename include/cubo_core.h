@@ -103,8 +103,14 @@ struct cubo_state {
 	cubo_u32 saved_cwnd;		/* Saved cwnd across PROBE_RTT/Recovery */
 	cubo_u32 tcp_cwnd;		/* Reno-friendly fallback window */
 	cubo_u32 ack_cnt;		/* ACK counter for TCP-friendliness */
-	cubo_u32 probe_rtt_min_us;	/* Lowest valid RTT during PROBE_RTT */
-	cubo_u32 probe_rtt_done_ms;	/* Exit time for PROBE_RTT or DRAIN round */
+	union {
+		cubo_u32 probe_rtt_min_us;	/* Lowest RTT during PROBE_RTT */
+		cubo_u32 last_rtt_us;		/* Latest RTT sample in CRUISE */
+	};
+	union {
+		cubo_u32 probe_rtt_done_ms;	/* Exit time for PROBE_RTT/DRAIN */
+		cubo_u32 prev_srtt_us;		/* Previous srtt_us in CRUISE */
+	};
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
 	cubo_u16 round_losses;		/* Packets lost in current round */

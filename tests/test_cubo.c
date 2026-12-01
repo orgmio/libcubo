@@ -153,11 +153,21 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 		}
 	}
 
-	/* Deterministic pseudo-random wireless/WAN packet loss */
+	/* Deterministic independent per-packet random wireless/WAN loss */
 	if (link->random_loss > 0.0) {
-		cubo_u32 mod = (cubo_u32)(1.0 / link->random_loss);
-		if (mod > 0 && (rand_seed_step % mod) == 1U)
-			rand_drops = 1U;
+		cubo_u32 threshold = (cubo_u32)(link->random_loss * 1000000.0 + 0.5);
+		cubo_u32 non_tail = send_pkts > tail_drops ? (send_pkts - tail_drops) : 0U;
+		cubo_u32 p;
+
+		for (p = 0U; p < non_tail; p++) {
+			cubo_u32 h = (rand_seed_step * 747796405U +
+				      p * 2891336453U + 1U);
+			h ^= h >> 16;
+			h *= 0x7feb352dU;
+			h ^= h >> 15;
+			if ((h % 1000000U) < threshold)
+				rand_drops++;
+		}
 	}
 
 	delivered_pkts = send_pkts > (tail_drops + rand_drops) ?
@@ -484,36 +494,116 @@ static void test_probe_rtt_and_idle_restart_and_undo(void)
 	printf("[PASS] test_probe_rtt_and_idle_restart_and_undo\n");
 }
 
+static void test_startup_handshake_and_pacing_ramp(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u64 init_pace = 0ULL;
+	cubo_u64 tx_pace = 0ULL;
+	cubo_u32 ss;
+	cubo_u32 cwnd = 10U;
+	cubo_u32 i;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000ULL, 60000U, cwnd, 1460U, 0ULL, &p, &init_pace);
+	ASSERT_TRUE(init_pace > 0ULL);
+
+	/* 1. App-limited 1-packet handshake ACK seeds tiny bw; on_tx_start must NOT drop to 1.0x */
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1060000ULL;
+	in.delivered = 1U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 1U;
+	in.rs_interval_us = 60000;
+	in.rs_rtt_us = 60000;
+	in.acked_sacked = 1U;
+	in.srtt_us = 60000U;
+	in.mss = 1460U;
+	in.cwnd = cwnd;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 0U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_app_limited = 1;
+	in.is_cwnd_limited = 0;
+	in.current_pacing_rate = init_pace;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate >= init_pace);
+
+	cubo_core_on_tx_start(&c, 1U, 1460U, 0ULL, out.pacing_rate, &tx_pace);
+	ASSERT_TRUE(tx_pace >= init_pace);
+
+	/* 2. Initial bulk flight ACKs with pacing (!is_cwnd_limited) still grow cwnd cleanly */
+	cwnd = out.cwnd;
+	for (i = 0U; i < 8U; i++) {
+		in.now_us += 2000ULL;
+		in.prior_delivered = 1U;
+		in.delivered += 1U;
+		in.rs_delivered = i + 1U;
+		in.rs_interval_us = 60000 + (cubo_s32)(i * 2000U);
+		in.acked_sacked = 1U;
+		in.cwnd = cwnd;
+		in.packets_in_flight = 9U - i; /* >= cwnd/2 for early ACKs */
+		in.is_app_limited = (i < 2U) ? 1 : 0;
+		in.is_cwnd_limited = 0;
+		in.current_pacing_rate = out.pacing_rate;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		cwnd = out.cwnd;
+	}
+	ASSERT_TRUE(cwnd >= 16U);
+
+	/* 3. Isolated non-queued startup loss keeps ssthresh >= cwnd */
+	ss = cubo_core_ssthresh(&c, &p, cwnd, 1460U, 60000U, CUBO_CA_OPEN);
+	ASSERT_TRUE(ss >= cwnd);
+
+	printf("[PASS] test_startup_handshake_and_pacing_ramp (cwnd=%u)\n", cwnd);
+}
+
 static void test_lossy_wan_throughput(void)
 {
-	/* 100 Mbps, 60 ms RTT, 1% continuous random loss (where classic CUBIC crawls) */
-	struct sim_link link = {
-		.bw_bps = 12500000ULL,
-		.prop_rtt_us = 60000U,
-		.buffer_pkts = 600U,
-		.mss = 1460U,
-		.random_loss = 0.01,
+	const struct {
+		cubo_u64 bw_bps;
+		cubo_u32 rtt_us;
+		cubo_u32 buf_pkts;
+		double   loss;
+		const char *label;
+	} cases[2] = {
+		{ 12500000ULL, 80000U, 1000U, 0.01, "100M/80ms/1%" },
+		{ 37500000ULL, 50000U, 1500U, 0.003, "300M/50ms/0.3%" },
 	};
-	struct sim_flow f;
-	cubo_u32 rtt;
-	double steady_avg = 0.0;
-	int steady_cnt = 0;
+	size_t idx;
 
-	sim_flow_init(&f, &link);
-	for (rtt = 1U; rtt <= 60U; rtt++) {
-		double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
-		if (rtt >= 20U) {
-			steady_avg += thr;
-			steady_cnt++;
+	for (idx = 0; idx < 2; idx++) {
+		struct sim_link link = {
+			.bw_bps = cases[idx].bw_bps,
+			.prop_rtt_us = cases[idx].rtt_us,
+			.buffer_pkts = cases[idx].buf_pkts,
+			.mss = 1460U,
+			.random_loss = cases[idx].loss,
+		};
+		struct sim_flow f;
+		cubo_u32 rtt;
+		double steady_avg = 0.0;
+		int steady_cnt = 0;
+
+		sim_flow_init(&f, &link);
+		for (rtt = 1U; rtt <= 120U; rtt++) {
+			double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
+			if (rtt >= 40U) {
+				steady_avg += thr;
+				steady_cnt++;
+			}
 		}
-	}
-	steady_avg /= (double)steady_cnt;
+		steady_avg /= (double)steady_cnt;
 
-	/* Math check: Mathis-like lossy CUBIC at 1% loss, 60ms RTT would stall << 30 Mbps;
-	 * cubo's BDP floor + startup keeps it near full line rate. */
-	ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.85);
-	printf("[PASS] test_lossy_wan_throughput (1%% random loss avg=%.2f Mbps / 100.00 Mbps)\n",
-	       steady_avg * 8.0 / 1e6);
+		/* Verify no downward ratchet under true per-packet random loss */
+		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.85);
+		printf("[PASS] test_lossy_wan_throughput (%s avg=%.2f Mbps / %.2f Mbps)\n",
+		       cases[idx].label, steady_avg * 8.0 / 1e6,
+		       (double)link.bw_bps * 8.0 / 1e6);
+	}
 }
 
 static void test_competes_with_cubic_flow(void)
@@ -956,6 +1046,7 @@ int main(void)
 	test_probe_rtt_updates_baseline_on_permanent_rtt_increase();
 	test_bottleneck_shrink_shallow_and_deep();
 	test_lossy_wan_throughput();
+	test_startup_handshake_and_pacing_ramp();
 	test_competes_with_cubic_flow();
 	printf("All libcubo tests passed!\n");
 	return 0;
