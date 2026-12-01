@@ -16,7 +16,26 @@
 
 #include "cubo_core.h"
 
+#ifndef CUBO_KBUILD_PROBED
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
+#define CUBO_HAVE_TCP_SND_CWND 1
+#else
+#define CUBO_HAVE_TCP_SND_CWND 0
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+#define CUBO_HAVE_CONG_CONTROL_FLAGS 1
+#else
+#define CUBO_HAVE_CONG_CONTROL_FLAGS 0
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+#define CUBO_HAVE_CWND_EVENT_TX_START 1
+#else
+#define CUBO_HAVE_CWND_EVENT_TX_START 0
+#endif
+#define CUBO_HAVE_MIN_TSO_SEGS 1
+#endif
+
+#if CUBO_HAVE_TCP_SND_CWND
 static inline u32 cubo_snd_cwnd(const struct tcp_sock *tp)
 {
 	return tcp_snd_cwnd(tp);
@@ -152,7 +171,7 @@ static void cubo_handle_cong_control(struct sock *sk, const struct rate_sample *
 	cubo_apply_pacing(sk, out.pacing_rate);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+#if CUBO_HAVE_CONG_CONTROL_FLAGS
 static void cubo_cong_control(struct sock *sk, u32 ack, int flag,
 			      const struct rate_sample *rs)
 {
@@ -201,7 +220,7 @@ static void cubo_tx_start_common(struct sock *sk)
 		cubo_apply_pacing(sk, new_pace);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#if CUBO_HAVE_CWND_EVENT_TX_START
 static void cubo_cwnd_event_tx_start(struct sock *sk)
 {
 	cubo_tx_start_common(sk);
@@ -228,11 +247,13 @@ static u32 cubo_sndbuf_expand(struct sock *sk)
 	return 3;
 }
 
+#if CUBO_HAVE_MIN_TSO_SEGS
 static u32 cubo_min_tso_segs(struct sock *sk)
 {
 	/* Match BBR's 1.2 Mbps threshold: 1 seg at low rate, 2 segs at high rate */
 	return READ_ONCE(sk->sk_pacing_rate) < 150000UL ? 1 : 2;
 }
+#endif
 
 static size_t cubo_get_info(struct sock *sk, u32 ext, int *attr,
 			    union tcp_cc_info *info)
@@ -265,13 +286,15 @@ static struct tcp_congestion_ops tcp_cubo_cong_ops __read_mostly = {
 	.cong_control	= cubo_cong_control,
 	.ssthresh	= cubo_ssthresh,
 	.set_state	= cubo_set_state,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#if CUBO_HAVE_CWND_EVENT_TX_START
 	.cwnd_event_tx_start = cubo_cwnd_event_tx_start,
 #else
 	.cwnd_event	= cubo_cwnd_event,
 #endif
 	.undo_cwnd	= cubo_undo_cwnd,
+#if CUBO_HAVE_MIN_TSO_SEGS
 	.min_tso_segs	= cubo_min_tso_segs,
+#endif
 	.sndbuf_expand	= cubo_sndbuf_expand,
 	.get_info	= cubo_get_info,
 };
