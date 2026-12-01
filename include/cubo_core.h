@@ -91,7 +91,10 @@ struct cubo_state {
 	cubo_u32 min_rtt_stamp_ms;	/* Timestamp when min_rtt was updated */
 	cubo_u32 next_rtt_delivered;	/* Delivered count at end of round */
 	cubo_u32 round_cnt;		/* Packet-timed round counter */
-	cubo_u32 full_bw;		/* Baseline bw for startup plateau check */
+	union {
+		cubo_u32 full_bw;	/* STARTUP plateau baseline (64 B/s) */
+		cubo_u32 round_bw_hi;	/* Post-STARTUP per-round peak BW */
+	};
 
 	cubo_u32 last_max_cwnd;		/* CUBIC W_max (segments) */
 	cubo_u32 bic_origin_point;	/* CUBIC curve origin (segments) */
@@ -107,7 +110,10 @@ struct cubo_state {
 	cubo_u16 round_losses;		/* Packets lost in current round */
 
 	cubo_u8  mode;			/* enum cubo_mode */
-	cubo_u8  full_bw_cnt;		/* Rounds without >=25% bw growth */
+	union {
+		cubo_u8 full_bw_cnt;	/* STARTUP rounds without >=25% growth */
+		cubo_u8 bw_drop_cnt;	/* CRUISE rounds with <75% bw vs filter */
+	};
 	cubo_u8  flags;			/* enum cubo_flags */
 	cubo_u8  ca_state_prev;		/* Last seen enum cubo_ca_state */
 };

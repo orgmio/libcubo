@@ -535,9 +535,10 @@ static void test_competes_with_cubic_flow(void)
 	cubo_u32 cubo_deliv = 0U, cubo_srtt = prop_rtt_us;
 	cubo_u8  cubo_state = CUBO_CA_OPEN;
 
-	/* Simplified competing CUBIC state */
+	/* Simplified competing RFC 9438 CUBIC state */
 	double cubic_cwnd = 10.0;
 	double cubic_wmax = 10.0;
+	double cubic_k = 0.0;
 	double cubic_ssthresh = 1e9;
 	double cubic_epoch_s = 0.0;
 
@@ -591,28 +592,32 @@ static void test_competes_with_cubic_flow(void)
 			double b_loss = b_send * drop_frac;
 			double dt_s = (double)rtt_us / 1e6;
 			if (b_loss >= 0.5) {
-				cubic_wmax = cubic_cwnd;
+				if (cubic_cwnd < cubic_wmax)
+					cubic_wmax = cubic_cwnd * 0.85;
+				else
+					cubic_wmax = cubic_cwnd;
 				cubic_ssthresh = cubic_cwnd * 0.7;
 				if (cubic_ssthresh < 2.0) cubic_ssthresh = 2.0;
 				cubic_cwnd = cubic_ssthresh;
 				cubic_epoch_s = 0.0;
+				if (cubic_wmax > cubic_cwnd) {
+					double v = (cubic_wmax - cubic_cwnd) * 0.75;
+					cubic_k = (double)cubo_cbrt64((cubo_u64)(v * 1000000.0)) / 100.0;
+				} else {
+					cubic_k = 0.0;
+				}
 			} else if (cubic_cwnd < cubic_ssthresh) {
 				cubic_cwnd += b_send; /* Slow start */
 			} else {
-				double k = 0.0;
 				double t_minus_k;
 				double target;
 				cubic_epoch_s += dt_s;
-				if (cubic_wmax > cubic_cwnd) {
-					double v = (cubic_wmax - cubic_cwnd) * 0.75;
-					k = (double)cubo_cbrt64((cubo_u64)(v * 1000000.0)) / 100.0;
-				}
-				t_minus_k = cubic_epoch_s - k;
+				t_minus_k = cubic_epoch_s - cubic_k;
 				target = 0.4 * t_minus_k * t_minus_k * t_minus_k + cubic_wmax;
 				if (target > cubic_cwnd)
 					cubic_cwnd += (target - cubic_cwnd) / 2.0;
 				else
-					cubic_cwnd += 0.5;
+					cubic_cwnd += 0.01;
 			}
 		}
 
@@ -873,6 +878,71 @@ static void test_probe_rtt_updates_baseline_on_permanent_rtt_increase(void)
 	printf("[PASS] test_probe_rtt_updates_baseline_on_permanent_rtt_increase\n");
 }
 
+static void test_bottleneck_shrink_shallow_and_deep(void)
+{
+	/*
+	 * Verify 100 Mbps -> 20 Mbps sudden bottleneck drop adapts pacing rate
+	 * and cwnd rapidly without repeated shallow-buffer tail drops, and
+	 * drains deep-buffer excess queue cleanly without oscillation.
+	 */
+	const struct {
+		cubo_u32 rtt_us;
+		cubo_u32 buf_pkts;
+		const char *label;
+	} cases[2] = {
+		{ 30000U, 40U, "shallow" },
+		{ 30000U, 500U, "deep" },
+	};
+	size_t idx;
+
+	for (idx = 0; idx < 2; idx++) {
+		struct sim_link link = {
+			.bw_bps = 12500000ULL, /* 100 Mbps */
+			.prop_rtt_us = cases[idx].rtt_us,
+			.buffer_pkts = cases[idx].buf_pkts,
+			.mss = 1460U,
+			.random_loss = 0.0,
+		};
+		struct sim_flow f;
+		cubo_u32 rtt;
+		cubo_u32 extra_loss_rtts = 0U;
+		cubo_u32 settle_rtts = 999U;
+		double steady_avg = 0.0;
+		int steady_cnt = 0;
+
+		sim_flow_init(&f, &link);
+
+		for (rtt = 1U; rtt <= 24U; rtt++)
+			(void)sim_step_round(&f, &link, rtt, NULL, NULL);
+		ASSERT_TRUE(f.ca.mode == CUBO_CRUISE);
+
+		/* Sudden 5x capacity drop: 100 Mbps -> 20 Mbps */
+		link.bw_bps = 2500000ULL;
+		for (rtt = 25U; rtt <= 65U; rtt++) {
+			cubo_u32 lost = 0U, rtt_us = 0U;
+			double thr = sim_step_round(&f, &link, rtt, &lost, &rtt_us);
+
+			if (rtt > 25U && lost > 0U)
+				extra_loss_rtts++;
+			if (settle_rtts == 999U && f.pacing_rate <= 2650000ULL)
+				settle_rtts = rtt - 25U;
+			if (rtt >= 45U) {
+				steady_avg += thr;
+				steady_cnt++;
+			}
+		}
+		steady_avg /= (double)steady_cnt;
+
+		ASSERT_TRUE(settle_rtts <= 4U);
+		ASSERT_TRUE(extra_loss_rtts == 0U);
+		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.94);
+		ASSERT_TRUE(cubo_core_bw_bps(&f.ca) <= 2700000ULL);
+		printf("[PASS] test_bottleneck_shrink (%s: settle=%u RTTs, extra_loss_rtts=%u, avg=%.2f Mbps)\n",
+		       cases[idx].label, settle_rtts, extra_loss_rtts,
+		       steady_avg * 8.0 / 1e6);
+	}
+}
+
 int main(void)
 {
 	test_cbrt64();
@@ -884,6 +954,7 @@ int main(void)
 	test_probe_rtt_and_idle_restart_and_undo();
 	test_probe_rtt_abort_on_loss_does_not_restore_cwnd();
 	test_probe_rtt_updates_baseline_on_permanent_rtt_increase();
+	test_bottleneck_shrink_shallow_and_deep();
 	test_lossy_wan_throughput();
 	test_competes_with_cubic_flow();
 	printf("All libcubo tests passed!\n");
