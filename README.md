@@ -29,7 +29,7 @@
 - [src/cubo_core.c](src/cubo_core.c)：纯定点 `cubo` 拥塞控制核心实现（内核模块与用户态测试共用）
 - [src/tcp_cubo.c](src/tcp_cubo.c)：Linux 内核 TCP 拥塞控制模块封装（兼容 Linux 5.x / 6.x / 7.x `tcp_congestion_ops` 接口）
 - [tests/test_cubo.c](tests/test_cubo.c)：核心算法单元测试与多场景离散轮次链路仿真测试
-- [Kbuild](Kbuild) / [Makefile](Makefile) / [dkms.conf](dkms.conf)：内核模块编译、测试与 DKMS 构建配置
+- [Kbuild](Kbuild) / [Makefile](Makefile)：内核模块编译、统一版本号（`VERSION`）、用户态测试与按需生成 `dkms.conf` 配置
 
 ---
 
@@ -53,6 +53,14 @@ make module
 
 ```bash
 make KDIR=/lib/modules/$(uname -r)/build module
+```
+
+如需按需生成 `dkms.conf` 或通过 DKMS 安装（版本号统一由 [Makefile](Makefile) 中的 `VERSION` 控制）：
+
+```bash
+make dkms.conf
+# 或直接一键生成配置并注册安装 DKMS：
+# sudo make dkms-install
 ```
 
 ### 3. 加载并启用 `cubo`
