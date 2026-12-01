@@ -22,17 +22,6 @@
 
 ---
 
-## 目录结构
-
-- [include/cubo_compat.h](include/cubo_compat.h)：内核态（`__KERNEL__`）与用户态可移植类型及 64 位除法兼容层
-- [include/cubo_core.h](include/cubo_core.h)：核心数据结构、状态机接口与遥测函数声明
-- [src/cubo_core.c](src/cubo_core.c)：纯定点 `cubo` 拥塞控制核心实现（内核模块与用户态测试共用）
-- [src/tcp_cubo.c](src/tcp_cubo.c)：Linux 内核 TCP 拥塞控制模块封装（兼容 Linux 5.x / 6.x / 7.x `tcp_congestion_ops` 接口）
-- [tests/test_cubo.c](tests/test_cubo.c)：核心算法单元测试与多场景离散轮次链路仿真测试
-- [Kbuild](Kbuild) / [Makefile](Makefile)：内核模块编译、统一版本号（`VERSION`）、用户态测试与按需生成 `dkms.conf` 配置
-
----
-
 ## 构建与测试
 
 ### 1. 运行用户态单元测试与链路仿真（无需内核头文件）

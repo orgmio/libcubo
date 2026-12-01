@@ -1,0 +1,70 @@
+name: How can anybody have you lose you?
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  make:
+    name: Build .ko for Ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Run test suite
+        run: make test
+
+      - name: Install build dependencies and kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install build-essential bc bison flex libelf-dev dwarves kmod
+          sudo apt-get install "linux-headers-$(uname -r)"
+      
+      - name: Resolve KDIR and build tcp_cubo.ko
+        run: |
+          KDIR="/lib/modules/$(uname -r)/build"
+          if [ ! -f "$KDIR/Makefile" ]; then
+            KDIR=""
+            for d in /usr/src/linux-headers-*; do
+              case "$d" in
+                *-common) continue ;;
+              esac
+              if [ -f "$d/Makefile" ] && [ -f "$d/Module.symvers" ]; then
+                KDIR="$d"
+              fi
+            done
+          fi
+          if [ -z "$KDIR" ] || [ ! -f "$KDIR/Makefile" ]; then
+            echo "No usable kernel headers found" >&2
+            ls -la /lib/modules /usr/src
+            exit 1
+          fi
+          echo "Using KDIR=$KDIR"
+          make KDIR="$KDIR" module
+          make dkms.conf
+          modinfo ./tcp_cubo.ko
+      
+      - name: Get version
+        id: get_version
+        shell: bash
+        run: |
+          cd ${{ env.project_name }}
+          VERSION=$(grep -E "^PKG_VERSION[[:space:]]*:=" Makefile | sed -E 's/.*:=[[:space:]]*//' | tr -d '[:space:]')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Release
+        uses: softprops/action-gh-release@master
+        with:
+          tag_name: v${{ steps.get_version.outputs.version }}
+          files: |
+            tcp_cubo.ko
+            dkms.conf
+          body: |
+            # 📝 更新日志
+            - 修复和改进。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
