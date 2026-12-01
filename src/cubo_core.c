@@ -648,7 +648,9 @@ static cubo_u32 cubo_cubic_update(struct cubo_state *c,
 			c->bic_origin_point = cwnd;
 		} else {
 			cubo_u64 diff = (cubo_u64)(c->last_max_cwnd - cwnd);
-			c->bic_K = cubo_cbrt64((3ULL << 28) * diff);
+			cubo_u64 cube_factor = (1ULL << 40) / (cubo_u64)CUBO_C_CUBIC;
+
+			c->bic_K = cubo_cbrt64(cube_factor * diff);
 			c->bic_origin_point = c->last_max_cwnd;
 		}
 	}

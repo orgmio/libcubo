@@ -35,8 +35,8 @@ static void test_cbrt64(void)
 	ASSERT_TRUE(cubo_cbrt64(1000000000ULL) == 1000U);
 	ASSERT_TRUE(cubo_cbrt64(~0ULL) == 2642245U);
 
-	/* K check for delta_W = 300: cbrt(0.75 * 300) * 1024 ~= 6228 */
-	ASSERT_TRUE(cubo_cbrt64((3ULL << 28) * 300ULL) == 6228U);
+	/* RFC 9438 K check for delta_W = 30: cbrt(30 / 0.4) * 1024 ~= 4316 */
+	ASSERT_TRUE(cubo_cbrt64(((1ULL << 40) / (cubo_u64)CUBO_C_CUBIC) * 30ULL) == 4316U);
 	printf("[PASS] test_cbrt64\n");
 }
 
