@@ -42,6 +42,7 @@
 #define CUBO_DEFAULT_DELAY_BRAKE_PCT	250U	/* 2.5x min_rtt soft brake */
 #define CUBO_DELAY_BRAKE_MIN_QUEUE_US	40000U	/* 40 ms standing queue guard */
 #define CUBO_MAX_DRAIN_ROUNDS		2U
+#define CUBO_MIN_CWND			4U	/* >= 4 pkts preserves 3-SACK fast recovery */
 #define CUBO_INFINITE_SSTHRESH		0x7fffffffU
 
 /* TCP CA states matching Linux enum tcp_ca_state */

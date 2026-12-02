@@ -281,7 +281,7 @@ cubo_u32 cubo_core_pacing_gain_q8(const struct cubo_state *c,
 			return CUBO_STEADY_GAIN;
 		if (cubo_is_queue_low(c, srtt_us) &&
 		    c->bw_drop_cnt == 0U &&
-		    c->ca_state_prev < CUBO_CA_CWR)
+		    c->ca_state_prev != CUBO_CA_LOSS)
 			return params->probe_gain;
 		return CUBO_STEADY_GAIN;
 	}
@@ -794,13 +794,10 @@ static void cubo_update_pacing_rate(const struct cubo_state *c,
 		 * is low and no recent loss/contraction occurred, capped at
 		 * 1.25x BtlBw so excess post-shrink cwnd cannot burst the pipe.
 		 */
-		if (in->ca_state >= CUBO_CA_CWR) {
-			if (in->ca_state == CUBO_CA_LOSS ||
-			    cubo_is_ack_queued(c, in))
-				rate = bw_rate > 0 ?
-					cubo_min(bw_rate, cwnd_rate) : cwnd_rate;
-			else
-				rate = bw_rate > 0 ? bw_rate : cwnd_rate;
+		if (in->ca_state == CUBO_CA_LOSS ||
+		    (in->ca_state >= CUBO_CA_CWR && cubo_is_ack_queued(c, in))) {
+			rate = bw_rate > 0 ?
+				cubo_min(bw_rate, cwnd_rate) : cwnd_rate;
 		} else if (bw_rate > 0 &&
 			   (c->bw_drop_cnt > 0U ||
 			    (cubo_is_ack_queued(c, in) &&
@@ -930,8 +927,8 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 			 * shallow-buffer tail drops.
 			 */
 			cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
-			cubo_u32 target = cubo_max(in->ssthresh, 2U);
-			cubo_u32 floor_cap = bdp + (bdp >> 3) + 4U;
+			cubo_u32 target = cubo_max(in->ssthresh, CUBO_MIN_CWND);
+			cubo_u32 floor_cap = bdp + (bdp >> 2) + 4U;
 			bool queued_or_shrunk = bw_contracted ||
 						cubo_is_ack_queued(c, in);
 
@@ -984,6 +981,12 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 			cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
 			cubo_u32 target;
 
+			if (cubo_minmax_get(&c->bw) > 0U &&
+			    bdp > CUBO_MIN_CWND &&
+			    cubo_is_queue_low(c, in->srtt_us) &&
+			    cwnd < bdp)
+				cwnd = bdp;
+
 			if (cubo_minmax_get(&c->bw) == 0 ||
 			    (in->delivered <= 20U &&
 			     (!in->is_app_limited || in->is_cwnd_limited ||
@@ -1002,10 +1005,36 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	} else if (c->mode == CUBO_DRAIN) {
 		/* Keep cwnd bounded smoothly around BDP during brief DRAIN */
 		cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
-		cwnd = cubo_max(cwnd, cubo_max(bdp, 4U));
+		cwnd = cubo_max(cwnd, cubo_max(bdp, CUBO_MIN_CWND));
 	} else {
-		/* CUBO_CRUISE: Paced CUBIC probing (advance even when pacing-limited) */
-		if (acked > 0 && (in->is_cwnd_limited || !in->is_app_limited)) {
+		/*
+		 * CUBO_CRUISE native BDP self-healing & paced CUBIC probing:
+		 * If a tail-loss RTO or kernel reset crushed cwnd far below
+		 * measured pipe capacity while queuing delay is low, pacing
+		 * makes it safe to immediately re-anchor at 1.0 * BDP
+		 * instead of stalling in a low-cwnd RTO spiral.
+		 */
+		cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
+		cubo_u32 heal_floor = cubo_max(CUBO_MIN_CWND, bdp);
+		cubo_u32 cong_ceil = cubo_min(in->ssthresh,
+					      cubo_max(bdp, CUBO_MIN_CWND));
+
+		if (acked > 0 &&
+		    cubo_minmax_get(&c->bw) > 0U &&
+		    c->bw_drop_cnt == 0U &&
+		    cubo_is_queue_low(c, in->srtt_us) &&
+		    cwnd < heal_floor) {
+			cwnd = heal_floor;
+			cwnd_cnt = 0U;
+			c->epoch_start_ms = 0;
+		} else if (acked > 0 &&
+			   in->ssthresh < CUBO_INFINITE_SSTHRESH &&
+			   cwnd < cong_ceil &&
+			   (in->is_cwnd_limited || !in->is_app_limited)) {
+			cwnd = cubo_min(cwnd + acked, cong_ceil);
+			cwnd_cnt = 0U;
+			c->epoch_start_ms = 0;
+		} else if (acked > 0 && (in->is_cwnd_limited || !in->is_app_limited)) {
 			bool fresh_epoch = (c->epoch_start_ms == 0);
 			cubo_u32 cnt = cubo_cubic_update(c, params, in, now_ms);
 
@@ -1015,11 +1044,11 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		}
 	}
 
-	/* Clamp cwnd safely */
+	/* Clamp cwnd safely (>= 4 segments preserves 3-SACK fast recovery) */
 	if (in->cwnd_clamp > 0)
-		cwnd = cubo_clamp(cwnd, 2U, in->cwnd_clamp);
+		cwnd = cubo_clamp(cwnd, CUBO_MIN_CWND, in->cwnd_clamp);
 	else
-		cwnd = cubo_max(cwnd, 2U);
+		cwnd = cubo_max(cwnd, CUBO_MIN_CWND);
 
 	if (c->mode == CUBO_CRUISE) {
 		if (in->rs_rtt_us > 0)
@@ -1042,18 +1071,19 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 	cubo_u32 bdp = cubo_core_bdp_pkts(c, mss);
 	cubo_u32 cubic_ss;
 	cubo_u32 bdp_floor;
-	bool queue_low = (ca_state != CUBO_CA_LOSS &&
-			  (c->flags & CUBO_FLAG_HAS_RTT) &&
+	bool queue_low = ((c->flags & CUBO_FLAG_HAS_RTT) &&
 			  c->min_rtt_us > 0 &&
+			  c->bw_drop_cnt == 0U &&
 			  cubo_is_queue_low(c, srtt_us));
 
-	if (c->mode == CUBO_STARTUP && ca_state != CUBO_CA_LOSS) {
+	(void)ca_state;
+	if (c->mode == CUBO_STARTUP) {
 		/*
 		 * Mild isolated loss during STARTUP should not crush the pipe
 		 * before startup completes; leave heavy-loss exit to round logic.
 		 */
 		if (cubo_is_queue_low(c, srtt_us))
-			return cubo_max(2U, cubo_max(cwnd, bdp));
+			return cubo_max(CUBO_MIN_CWND, cubo_max(cwnd, bdp));
 	}
 
 	/* Update CUBIC W_max once per congestion episode; preserve curve on non-queued drops */
@@ -1067,23 +1097,24 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 			}
 			c->epoch_start_ms = 0;
 		} else {
-			cubo_u32 anchor = (bdp > 2U) ? bdp : cwnd;
+			cubo_u32 anchor = (bdp > CUBO_MIN_CWND) ? bdp : cwnd;
 			if (c->last_max_cwnd < anchor)
 				c->last_max_cwnd = anchor;
 		}
 		c->flags |= CUBO_FLAG_CONG_REDUCED;
 	}
 
-	cubic_ss = cubo_max(2U, (cwnd * CUBO_BETA_CUBIC) / CUBO_BETA_SCALE);
+	cubic_ss = cubo_max(CUBO_MIN_CWND,
+			    (cwnd * CUBO_BETA_CUBIC) / CUBO_BETA_SCALE);
 
 	/*
 	 * BDP+headroom floor on non-queued loss: prevents random wireless/WAN
 	 * packet loss from collapsing cwnd/BtlBw in a downward spiral.
 	 */
-	if (queue_low && bdp > 2U) {
-		cubo_u32 bdp_headroom = bdp + (bdp >> 3) + 4U;
+	if (queue_low && bdp > CUBO_MIN_CWND) {
+		cubo_u32 bdp_headroom = bdp + (bdp >> 2) + 4U;
 		bdp_floor = cubo_min(cwnd, bdp_headroom);
-		return cubo_max(cubic_ss, cubo_max(2U, bdp_floor));
+		return cubo_max(cubic_ss, cubo_max(CUBO_MIN_CWND, bdp_floor));
 	}
 
 	return cubic_ss;

@@ -1033,6 +1033,90 @@ static void test_bottleneck_shrink_shallow_and_deep(void)
 	}
 }
 
+static void test_rto_tail_loss_self_healing(void)
+{
+	/*
+	 * Reproduce bursty multiplexed proxy traffic over a 100 Mbps, 78 ms
+	 * path with 12% random WAN packet loss and periodic tail-loss RTOs
+	 * where the kernel forces snd_cwnd = 1 and immediately returns to
+	 * TCP_CA_Open upon 1-packet tail repair.
+	 */
+	struct sim_link link = {
+		.bw_bps = 12500000ULL, /* 100 Mbps */
+		.prop_rtt_us = 78000U,
+		.buffer_pkts = 600U,
+		.mss = 1440U,
+		.random_loss = 0.12,
+	};
+	struct sim_flow f;
+	cubo_u32 rtt;
+	double post_rto_avg = 0.0;
+	int post_cnt = 0;
+
+	sim_flow_init(&f, &link);
+
+	for (rtt = 1U; rtt <= 80U; rtt++) {
+		/* Every 8 rounds in steady state, inject a kernel tail-loss RTO */
+		if (rtt >= 20U && (rtt % 8U) == 0U) {
+			struct cubo_ack_in in;
+			struct cubo_ack_out out;
+
+			f.ssthresh = cubo_core_ssthresh(&f.ca, &f.params, f.cwnd,
+							link.mss, f.srtt_us,
+							CUBO_CA_LOSS);
+			cubo_core_on_state_change(&f.ca, CUBO_CA_LOSS, f.cwnd);
+			f.cwnd = 1U; /* tcp_enter_loss() sets snd_cwnd = 1 */
+
+			/* 1 tail packet retransmitted & ACKed -> kernel exits to CA_OPEN */
+			cubo_core_on_state_change(&f.ca, CUBO_CA_OPEN, 2U);
+			f.ca_state = CUBO_CA_OPEN;
+
+			memset(&in, 0, sizeof(in));
+			f.now_us += link.prop_rtt_us;
+			in.now_us = f.now_us;
+			in.current_pacing_rate = f.pacing_rate;
+			in.prior_delivered = f.delivered;
+			f.delivered += 1U;
+			in.delivered = f.delivered;
+			in.rs_delivered = 1U;
+			in.rs_interval_us = (cubo_s32)link.prop_rtt_us;
+			in.rs_rtt_us = (cubo_s32)link.prop_rtt_us;
+			in.acked_sacked = 1U;
+			in.srtt_us = f.srtt_us;
+			in.mss = link.mss;
+			in.cwnd = 2U;
+			in.ssthresh = f.ssthresh;
+			in.cwnd_clamp = 1000000U;
+			in.ca_state = CUBO_CA_OPEN;
+			in.is_app_limited = 1;
+
+			cubo_core_on_ack(&f.ca, &f.params, &in, &out);
+			f.cwnd = out.cwnd;
+			f.cwnd_cnt = out.cwnd_cnt;
+			f.pacing_rate = out.pacing_rate;
+
+			/* Must never stall at cwnd=2; self-heals immediately to >= 4 & 1.0*BDP */
+			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
+			ASSERT_TRUE(f.cwnd >= (cubo_core_bdp_pkts(&f.ca, link.mss) * 80U) / 100U);
+		}
+
+		{
+			double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
+			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
+			if (rtt >= 30U) {
+				post_rto_avg += thr;
+				post_cnt++;
+			}
+		}
+	}
+
+	post_rto_avg /= (double)post_cnt;
+	/* Despite 12% random loss + repeated RTOs, maintains > 75 Mbps on 100 Mbps path! */
+	ASSERT_TRUE(post_rto_avg >= (double)link.bw_bps * 0.75);
+	printf("[PASS] test_rto_tail_loss_self_healing (12%% loss + periodic RTO avg=%.2f Mbps / 100.00 Mbps)\n",
+	       post_rto_avg * 8.0 / 1e6);
+}
+
 int main(void)
 {
 	test_cbrt64();
@@ -1046,6 +1130,7 @@ int main(void)
 	test_probe_rtt_updates_baseline_on_permanent_rtt_increase();
 	test_bottleneck_shrink_shallow_and_deep();
 	test_lossy_wan_throughput();
+	test_rto_tail_loss_self_healing();
 	test_startup_handshake_and_pacing_ramp();
 	test_competes_with_cubic_flow();
 	printf("All libcubo tests passed!\n");

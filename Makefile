@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-VERSION = 0.0.6
+VERSION = 0.0.7
 
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
