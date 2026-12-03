@@ -1,10 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * cubo_core.h - Core fixed-point state machine for the cubo congestion control
+ * cubo_core.h - Core fixed-point engine for the cubo congestion control
  *
- * cubo combines BBR-style fast startup & pacing with CUBIC-style steady-state
- * bandwidth saturation, avoiding the classic trade-off between slow CUBIC
- * ramp-up and BBR steady-state under-utilization.
+ * cubo uses a native rate-and-delay-driven control loop:
+ *   1. Fast exponential pipe opening until delivery stops scaling or
+ *      queue-backed congestion appears;
+ *   2. Continuous active bandwidth probing whenever data is flowing and
+ *      standing queue delay remains healthy, with smart steady-pressure hold
+ *      when delay rises without throughput gain;
+ *   3. Differentiated loss response:
+ *      - Non-queued loss (random wireless/WAN drop or policer): -5% micro-step
+ *        with fast recovery back up once loss subsides;
+ *      - Queue-backed congestion loss: gentle -14% backoff instead of 30% cut.
  */
 #ifndef CUBO_CORE_H
 #define CUBO_CORE_H
@@ -15,33 +22,31 @@
 #define CUBO_GAIN_SHIFT		8
 #define CUBO_GAIN_UNIT		(1U << CUBO_GAIN_SHIFT)
 
-/* Bandwidth unit: 64 bytes/sec per unit (15625 == 1,000,000 / 64) */
+/* Rate unit: 64 bytes/sec per unit (15625 == 1,000,000 / 64) */
 #define CUBO_BW_SHIFT		6
 #define CUBO_BW_USEC_NUM	15625ULL
 
-/* CUBIC constants in 1024-scaled fixed point (RFC 9438) */
-#define CUBO_BETA_SCALE		1024U
-#define CUBO_BETA_CUBIC		717U	/* 717/1024 ~= 0.7002 */
-#define CUBO_C_CUBIC		410U	/* 410/1024 ~= 0.4004 */
-#define CUBO_HZ_SHIFT		10	/* 1024 ticks/sec for cubic curve */
-#define CUBO_HZ			(1U << CUBO_HZ_SHIFT)
+/* Default algorithm gains & ratios (in 1/256 fixed-point units) */
+#define CUBO_FAST_GAIN		704U	/* 2.75x fast pipe opening */
+#define CUBO_PROBE_GAIN		276U	/* ~1.078x continuous active probing */
+#define CUBO_RECOVER_UP_GAIN	282U	/* ~1.102x quick rebound after clean round */
+#define CUBO_HOLD_GAIN		256U	/* 1.00x smart steady-pressure hold */
+#define CUBO_GENTLE_RELIEF_GAIN	244U	/* ~0.953x subtle relief on bloated queue */
+#define CUBO_REF_RTT_GAIN	192U	/* 0.75x lightweight min_rtt refresh */
 
-/* Default pacing/startup gains (in 1/256 units) */
-#define CUBO_STARTUP_GAIN	739U	/* 2/ln(2) ~= 2.885x */
-#define CUBO_DRAIN_GAIN		128U	/* 0.50x to drain startup queue fast */
-#define CUBO_PROBE_GAIN		272U	/* 1.0625x smooth probe headroom */
-#define CUBO_STEADY_GAIN	256U	/* 1.00x when queue is forming */
-#define CUBO_PROBE_RTT_GAIN	192U	/* 0.75x gentle RTT probe */
-#define CUBO_RECOVERY_GAIN	230U	/* ~0.90x pacing relief during queue loss */
+/* Loss backoff factors (in 1/1024 fixed-point units) */
+#define CUBO_SCALE_1024		1024U
+#define CUBO_FLAT_LOSS_BETA	973U	/* 973/1024 ~= 0.950 (-5% on non-queued loss) */
+#define CUBO_CONG_LOSS_BETA	901U	/* 901/1024 ~= 0.880 (-12% on queued loss) */
 
 /* Default algorithm thresholds */
-#define CUBO_BW_WIN_ROUNDS		10U
-#define CUBO_FULL_BW_ROUNDS		3U
-#define CUBO_PROBE_RTT_INTERVAL_MS	10000U
-#define CUBO_PROBE_RTT_DURATION_MS	200U
-#define CUBO_DEFAULT_DELAY_BRAKE_PCT	250U	/* 2.5x min_rtt soft brake */
-#define CUBO_DELAY_BRAKE_MIN_QUEUE_US	40000U	/* 40 ms standing queue guard */
-#define CUBO_MAX_DRAIN_ROUNDS		2U
+#define CUBO_BW_WIN_ROUNDS		8U
+#define CUBO_FAST_FLAT_ROUNDS		2U
+#define CUBO_REF_RTT_INTERVAL_MS	10000U
+#define CUBO_REF_RTT_DURATION_MS	160U
+#define CUBO_DEFAULT_HOLD_DELAY_PCT	175U	/* 1.75x min_rtt smart steady hold */
+#define CUBO_HOLD_MIN_QUEUE_US		15000U	/* >= 15 ms standing queue guard */
+#define CUBO_LOW_QUEUE_FLOOR_US		1500U	/* 1.5 ms jitter guard on low-RTT LAN/DC */
 #define CUBO_MIN_CWND			4U	/* >= 4 pkts preserves 3-SACK fast recovery */
 #define CUBO_INFINITE_SSTHRESH		0x7fffffffU
 
@@ -54,22 +59,24 @@ enum cubo_ca_state {
 	CUBO_CA_LOSS		= 4,
 };
 
-enum cubo_mode {
-	CUBO_STARTUP	= 0,	/* BBR-like exponential pipe opening */
-	CUBO_DRAIN	= 1,	/* Drain excess startup queue to ~1 BDP */
-	CUBO_CRUISE	= 2,	/* Paced CUBIC probing + BDP floor */
-	CUBO_PROBE_RTT	= 3,	/* Lightweight periodic min_rtt refresh */
+enum cubo_phase {
+	CUBO_PHASE_FAST_START	= 0,	/* Rapid exponential pipe opening */
+	CUBO_PHASE_ACTIVE_PROBE	= 1,	/* Continuous active probing + smart hold */
+	CUBO_PHASE_REF_RTT	= 2,	/* Lightweight min_rtt baseline refresh */
 };
 
 enum cubo_flags {
 	CUBO_FLAG_HAS_RTT		= 1U << 0,
-	CUBO_FLAG_FULL_BW_REACHED	= 1U << 1,
-	CUBO_FLAG_ROUND_START		= 1U << 2,
-	CUBO_FLAG_IDLE_RESTART		= 1U << 3,
-	CUBO_FLAG_PROBE_RTT_ARMED	= 1U << 4,
-	CUBO_FLAG_CONG_REDUCED		= 1U << 5,
-	CUBO_FLAG_PROBE_RTT_DRAINED	= 1U << 6,
-	CUBO_FLAG_PROBE_RTT_ABORTED	= 1U << 7,
+	CUBO_FLAG_ROUND_START		= 1U << 1,
+	CUBO_FLAG_IDLE_RESTART		= 1U << 2,
+	CUBO_FLAG_EPISODE_CUT		= 1U << 3,
+	CUBO_FLAG_RECOVERING_DIP	= 1U << 4,	/* Recovering from -5% flat-loss dip */
+	CUBO_FLAG_REF_RTT_ARMED		= 1U << 5,
+	CUBO_FLAG_REF_RTT_DRAINED	= 1U << 6,
+	CUBO_FLAG_REF_RTT_ABORTED	= 1U << 7,
+	CUBO_FLAG_HAS_FLAT_LOSS		= 1U << 8,
+	CUBO_FLAG_CONTESTING		= 1U << 9,	/* Competing flow detected: fill pipe! */
+	CUBO_FLAG_RTT_VERIFIED		= 1U << 10,	/* Completed at least one clean/REF_RTT check */
 };
 
 struct cubo_minmax_sample {
@@ -83,57 +90,53 @@ struct cubo_minmax {
 
 /*
  * Per-socket congestion control state.
- * Kept strictly <= 88 bytes to fit inside struct inet_connection_sock.icsk_ca_priv
+ * Strictly <= 88 bytes to fit inside struct inet_connection_sock.icsk_ca_priv
  * across Linux 4.15 through Linux 7.x+.
  */
 struct cubo_state {
-	struct cubo_minmax bw;		/* Windowed max delivery rate (64 B/s) */
-	cubo_u32 min_rtt_us;		/* Min observed RTT (us) */
-	cubo_u32 min_rtt_stamp_ms;	/* Timestamp when min_rtt was updated */
-	cubo_u32 next_rtt_delivered;	/* Delivered count at end of round */
-	cubo_u32 round_cnt;		/* Packet-timed round counter */
+	struct cubo_minmax max_bw;	/* Windowed max delivery rate (64 B/s) */
+	cubo_u32 target_rate;		/* Active probing rate state (64 B/s) */
+	cubo_u32 round_bw_hi;		/* Peak delivery rate in current round (64 B/s) */
 	union {
-		cubo_u32 full_bw;	/* STARTUP plateau baseline (64 B/s) */
-		cubo_u32 round_bw_hi;	/* Post-STARTUP per-round peak BW */
+		cubo_u32 fast_base_bw;	/* FAST_START growth baseline (64 B/s) */
+		cubo_u32 pre_dip_rate;	/* Rate before -5% flat-loss dip (64 B/s) */
 	};
 
-	cubo_u32 last_max_cwnd;		/* CUBIC W_max (segments) */
-	cubo_u32 bic_origin_point;	/* CUBIC curve origin (segments) */
-	cubo_u32 bic_K;			/* CUBIC inflection time K (1/1024 s) */
-	cubo_u32 epoch_start_ms;	/* CUBIC epoch start (ms, 0 = unset) */
-	cubo_u32 saved_cwnd;		/* Saved cwnd across PROBE_RTT/Recovery */
-	cubo_u32 tcp_cwnd;		/* Reno-friendly fallback window */
-	cubo_u32 ack_cnt;		/* ACK counter for TCP-friendliness */
+	cubo_u32 min_rtt_us;		/* Propagation baseline RTT (us) */
+	cubo_u32 min_rtt_stamp_ms;	/* Timestamp when min_rtt was refreshed */
 	union {
-		cubo_u32 probe_rtt_min_us;	/* Lowest RTT during PROBE_RTT */
-		cubo_u32 last_rtt_us;		/* Latest RTT sample in CRUISE */
+		cubo_u32 last_rtt_us;	/* Latest RTT sample in active probing (us) */
+		cubo_u32 ref_rtt_min_us;/* Lowest drained RTT seen in REF_RTT (us) */
 	};
-	union {
-		cubo_u32 probe_rtt_done_ms;	/* Exit time for PROBE_RTT/DRAIN */
-		cubo_u32 prev_srtt_us;		/* Previous srtt_us in CRUISE */
-	};
+	cubo_u32 prev_srtt_us;		/* Previous smoothed RTT (us) */
+
+	cubo_u32 next_rtt_delivered;	/* Delivered marker for packet-timed round */
+	cubo_u32 round_cnt;		/* Packet-timed RTT round counter */
+	cubo_u32 extra_acked_pkts;	/* Recent ACK aggregation allowance (pkts) */
+	cubo_u32 saved_cwnd;		/* Saved cwnd across recovery / REF_RTT */
+	cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
 	cubo_u16 round_losses;		/* Packets lost in current round */
+	cubo_u16 flags;			/* enum cubo_flags */
 
-	cubo_u8  mode;			/* enum cubo_mode */
-	union {
-		cubo_u8 full_bw_cnt;	/* STARTUP rounds without >=25% growth */
-		cubo_u8 bw_drop_cnt;	/* CRUISE rounds with <75% bw vs filter */
-	};
-	cubo_u8  flags;			/* enum cubo_flags */
-	cubo_u8  ca_state_prev;		/* Last seen enum cubo_ca_state */
+	cubo_u8  phase;			/* enum cubo_phase */
+	cubo_u8  ca_state_prev;		/* Previous enum cubo_ca_state */
+	cubo_u8  clean_rounds;		/* Consecutive low-loss rounds */
+	cubo_u8  stall_rounds;		/* Rounds without BW growth / shrunk BW */
+	cubo_u8  loss_streak;		/* Consecutive rounds with flat policer loss */
+	cubo_u8  probe_rounds;		/* Rounds spent in ACTIVE_PROBE */
 };
 
 /* Tunable parameters (populated from kernel module_param or defaults) */
 struct cubo_params {
-	cubo_u32 startup_gain;		/* Pacing/cwnd gain in STARTUP (Q8) */
-	cubo_u32 probe_gain;		/* Pacing headroom in CRUISE open (Q8) */
-	cubo_u32 delay_brake_pct;	/* Queueing soft-brake % of min_rtt (0=off) */
+	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 704) */
+	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 276) */
+	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 5%) */
+	cubo_u32 cong_loss_pct;		/* Queued congestion loss drop % (default 14%) */
+	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 175%) */
 	cubo_u32 probe_rtt_interval_ms;	/* min_rtt expiration interval (ms) */
-	cubo_u32 probe_rtt_duration_ms;	/* PROBE_RTT dwell duration (ms) */
-	cubo_u8  tcp_friendliness;	/* 1 = enable RFC 9438 Reno floor */
-	cubo_u8  fast_convergence;	/* 1 = enable RFC 9438 fast convergence */
+	cubo_u32 probe_rtt_duration_ms;	/* REF_RTT dwell duration (ms) */
 };
 
 /* Input snapshot from TCP stack on each ACK event */
@@ -172,21 +175,20 @@ struct cubo_ack_out {
 
 static inline void cubo_params_init_defaults(struct cubo_params *p)
 {
-	p->startup_gain = CUBO_STARTUP_GAIN;
+	p->startup_gain = CUBO_FAST_GAIN;
 	p->probe_gain = CUBO_PROBE_GAIN;
-	p->delay_brake_pct = CUBO_DEFAULT_DELAY_BRAKE_PCT;
-	p->probe_rtt_interval_ms = CUBO_PROBE_RTT_INTERVAL_MS;
-	p->probe_rtt_duration_ms = CUBO_PROBE_RTT_DURATION_MS;
-	p->tcp_friendliness = 1;
-	p->fast_convergence = 1;
+	p->flat_loss_pct = 5U;
+	p->cong_loss_pct = 12U;
+	p->hold_delay_pct = CUBO_DEFAULT_HOLD_DELAY_PCT;
+	p->probe_rtt_interval_ms = CUBO_REF_RTT_INTERVAL_MS;
+	p->probe_rtt_duration_ms = CUBO_REF_RTT_DURATION_MS;
 }
 
-/* Windowed max filter & math helpers exposed for unit testing */
+/* Windowed max filter helpers exposed for unit testing */
 cubo_u32 cubo_minmax_get(const struct cubo_minmax *m);
 cubo_u32 cubo_minmax_reset(struct cubo_minmax *m, cubo_u32 t, cubo_u32 meas);
 cubo_u32 cubo_minmax_running_max(struct cubo_minmax *m, cubo_u32 win,
 				 cubo_u32 t, cubo_u32 meas);
-cubo_u32 cubo_cbrt64(cubo_u64 x);
 
 /* Core congestion control entry points */
 void cubo_core_init(struct cubo_state *c, cubo_u64 now_us, cubo_u32 srtt_us,
@@ -204,8 +206,9 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 void cubo_core_on_state_change(struct cubo_state *c, cubo_u8 new_state,
 			       cubo_u32 cwnd);
 
-void cubo_core_on_tx_start(struct cubo_state *c, cubo_u8 is_app_limited,
-			   cubo_u32 mss, cubo_u64 max_pacing_rate,
+void cubo_core_on_tx_start(struct cubo_state *c, const struct cubo_params *params,
+			   cubo_u8 is_app_limited, cubo_u32 mss,
+			   cubo_u64 max_pacing_rate,
 			   cubo_u64 current_pacing_rate,
 			   cubo_u64 *pacing_rate_out);
 

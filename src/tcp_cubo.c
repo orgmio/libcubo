@@ -2,9 +2,9 @@
 /*
  * tcp_cubo.c - Linux kernel TCP congestion control module for cubo
  *
- * cubo combines BBR-style fast startup & pacing with CUBIC-style steady-state
- * bandwidth probing so modern connections start fast without sacrificing peak
- * throughput.
+ * cubo uses fast pipe opening, continuous active bandwidth probing with smart
+ * steady-pressure hold, and differentiated loss backoff (-5% on non-queued
+ * loss with rapid rebound vs -14% gentle backoff on queued congestion).
  */
 
 #include <linux/inet_diag.h>
@@ -58,52 +58,52 @@ static inline void cubo_snd_cwnd_set(struct tcp_sock *tp, u32 val)
 }
 #endif
 
-static uint param_startup_gain __read_mostly = CUBO_STARTUP_GAIN;
+static uint param_startup_gain __read_mostly = CUBO_FAST_GAIN;
 module_param_named(startup_gain, param_startup_gain, uint, 0644);
 MODULE_PARM_DESC(startup_gain,
-		 "STARTUP pacing/cwnd gain in 1/256 units (default 739 ~= 2.885x)");
+		 "Fast-start pacing/cwnd gain in 1/256 units (default 704 = 2.75x)");
 
 static uint param_probe_gain __read_mostly = CUBO_PROBE_GAIN;
 module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
-		 "CRUISE pacing headroom gain in 1/256 units (default 272 = 1.0625x)");
+		 "Continuous active probing gain in 1/256 units (default 276 ~= 1.078x)");
 
-static uint param_delay_brake_pct __read_mostly = CUBO_DEFAULT_DELAY_BRAKE_PCT;
-module_param_named(delay_brake_pct, param_delay_brake_pct, uint, 0644);
-MODULE_PARM_DESC(delay_brake_pct,
-		 "Soft delay brake threshold in % of min_rtt (0=disabled, default 250)");
+static uint param_flat_loss_pct __read_mostly = 5U;
+module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);
+MODULE_PARM_DESC(flat_loss_pct,
+		 "Rate reduction % on sudden loss with flat delay (default 5)");
 
-static uint param_probe_rtt_interval_ms __read_mostly = CUBO_PROBE_RTT_INTERVAL_MS;
+static uint param_cong_loss_pct __read_mostly = 12U;
+module_param_named(cong_loss_pct, param_cong_loss_pct, uint, 0644);
+MODULE_PARM_DESC(cong_loss_pct,
+		 "Gentle rate backoff % on queued congestion loss (default 12)");
+
+static uint param_hold_delay_pct __read_mostly = CUBO_DEFAULT_HOLD_DELAY_PCT;
+module_param_named(hold_delay_pct, param_hold_delay_pct, uint, 0644);
+MODULE_PARM_DESC(hold_delay_pct,
+		 "Smart steady-pressure hold threshold in % of min_rtt (0=off, default 175)");
+
+static uint param_probe_rtt_interval_ms __read_mostly = CUBO_REF_RTT_INTERVAL_MS;
 module_param_named(probe_rtt_interval_ms, param_probe_rtt_interval_ms, uint, 0644);
 MODULE_PARM_DESC(probe_rtt_interval_ms,
 		 "min_rtt refresh interval in milliseconds (default 10000)");
 
-static uint param_probe_rtt_duration_ms __read_mostly = CUBO_PROBE_RTT_DURATION_MS;
+static uint param_probe_rtt_duration_ms __read_mostly = CUBO_REF_RTT_DURATION_MS;
 module_param_named(probe_rtt_duration_ms, param_probe_rtt_duration_ms, uint, 0644);
 MODULE_PARM_DESC(probe_rtt_duration_ms,
-		 "PROBE_RTT dwell duration in milliseconds (default 200)");
-
-static uint param_tcp_friendliness __read_mostly = 1;
-module_param_named(tcp_friendliness, param_tcp_friendliness, uint, 0644);
-MODULE_PARM_DESC(tcp_friendliness,
-		 "Enable RFC 9438 Reno-friendly floor in CRUISE (default 1)");
-
-static uint param_fast_convergence __read_mostly = 1;
-module_param_named(fast_convergence, param_fast_convergence, uint, 0644);
-MODULE_PARM_DESC(fast_convergence,
-		 "Enable RFC 9438 fast convergence on loss (default 1)");
+		 "REF_RTT dwell duration in milliseconds (default 160)");
 
 static void cubo_load_params(struct cubo_params *p)
 {
 	p->startup_gain = clamp_t(u32, READ_ONCE(param_startup_gain), 256U, 2048U);
-	p->probe_gain = clamp_t(u32, READ_ONCE(param_probe_gain), 256U, 1024U);
-	p->delay_brake_pct = min_t(u32, READ_ONCE(param_delay_brake_pct), 10000U);
+	p->probe_gain = clamp_t(u32, READ_ONCE(param_probe_gain), 257U, 1024U);
+	p->flat_loss_pct = clamp_t(u32, READ_ONCE(param_flat_loss_pct), 1U, 50U);
+	p->cong_loss_pct = clamp_t(u32, READ_ONCE(param_cong_loss_pct), 5U, 70U);
+	p->hold_delay_pct = min_t(u32, READ_ONCE(param_hold_delay_pct), 10000U);
 	p->probe_rtt_interval_ms = clamp_t(u32, READ_ONCE(param_probe_rtt_interval_ms),
 					   1000U, 600000U);
 	p->probe_rtt_duration_ms = clamp_t(u32, READ_ONCE(param_probe_rtt_duration_ms),
 					   20U, 2000U);
-	p->tcp_friendliness = READ_ONCE(param_tcp_friendliness) ? 1 : 0;
-	p->fast_convergence = READ_ONCE(param_fast_convergence) ? 1 : 0;
 }
 
 static inline void cubo_apply_pacing(struct sock *sk, u64 rate_bps)
@@ -210,9 +210,12 @@ static void cubo_tx_start_common(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct cubo_state *ca = inet_csk_ca(sk);
+	struct cubo_params params;
 	u64 new_pace = 0;
 
-	cubo_core_on_tx_start(ca, tp->app_limited ? 1 : 0, tp->mss_cache,
+	cubo_load_params(&params);
+	cubo_core_on_tx_start(ca, &params, tp->app_limited ? 1 : 0,
+			      tp->mss_cache,
 			      READ_ONCE(sk->sk_max_pacing_rate),
 			      READ_ONCE(sk->sk_pacing_rate),
 			      &new_pace);
@@ -250,7 +253,6 @@ static u32 cubo_sndbuf_expand(struct sock *sk)
 #if CUBO_HAVE_MIN_TSO_SEGS
 static u32 cubo_min_tso_segs(struct sock *sk)
 {
-	/* Match BBR's 1.2 Mbps threshold: 1 seg at low rate, 2 segs at high rate */
 	return READ_ONCE(sk->sk_pacing_rate) < 150000UL ? 1 : 2;
 }
 #endif
@@ -314,11 +316,11 @@ module_init(cubo_register);
 module_exit(cubo_unregister);
 
 #ifndef CUBO_VERSION
-#define CUBO_VERSION "0.0.1"
+#define CUBO_VERSION "0.1.0"
 #endif
 
 MODULE_AUTHOR("libcubo contributors");
 MODULE_LICENSE("GPL v2");
 MODULE_VERSION(CUBO_VERSION);
-MODULE_DESCRIPTION("TCP cubo (BBR-startup/pacing + CUBIC steady-state hybrid)");
+MODULE_DESCRIPTION("TCP cubo (fast-start + continuous active probing congestion control)");
 MODULE_ALIAS("tcp_cubo");

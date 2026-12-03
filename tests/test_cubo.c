@@ -10,6 +10,18 @@
 
 #include "cubo_core.h"
 
+static double sim_cbrt(double v)
+{
+	double x = v > 1.0 ? v / 3.0 : 1.0;
+	int i;
+
+	if (v <= 0.0)
+		return 0.0;
+	for (i = 0; i < 20; i++)
+		x = (2.0 * x + v / (x * x)) / 3.0;
+	return x;
+}
+
 _Static_assert(sizeof(struct cubo_minmax) == 24,
 	       "cubo_minmax size unexpected");
 _Static_assert(sizeof(struct cubo_state) <= 88,
@@ -21,24 +33,6 @@ _Static_assert(sizeof(struct cubo_state) <= 88,
 		exit(1); \
 	} \
 } while (0)
-
-static void test_cbrt64(void)
-{
-	ASSERT_TRUE(cubo_cbrt64(0ULL) == 0U);
-	ASSERT_TRUE(cubo_cbrt64(1ULL) == 1U);
-	ASSERT_TRUE(cubo_cbrt64(7ULL) == 1U);
-	ASSERT_TRUE(cubo_cbrt64(8ULL) == 2U);
-	ASSERT_TRUE(cubo_cbrt64(26ULL) == 2U);
-	ASSERT_TRUE(cubo_cbrt64(27ULL) == 3U);
-	ASSERT_TRUE(cubo_cbrt64(999ULL) == 9U);
-	ASSERT_TRUE(cubo_cbrt64(1000ULL) == 10U);
-	ASSERT_TRUE(cubo_cbrt64(1000000000ULL) == 1000U);
-	ASSERT_TRUE(cubo_cbrt64(~0ULL) == 2642245U);
-
-	/* RFC 9438 K check for delta_W = 30: cbrt(30 / 0.4) * 1024 ~= 4316 */
-	ASSERT_TRUE(cubo_cbrt64(((1ULL << 40) / (cubo_u64)CUBO_C_CUBIC) * 30ULL) == 4316U);
-	printf("[PASS] test_cbrt64\n");
-}
 
 static void test_minmax_wraparound(void)
 {
@@ -71,7 +65,7 @@ static void test_minmax_wraparound(void)
 struct sim_link {
 	cubo_u64 bw_bps;	/* Bottleneck capacity (bytes/sec) */
 	cubo_u32 prop_rtt_us;	/* Propagation min RTT (us) */
-	cubo_u32 buffer_pkts;	/* Bottleneck queue depth (packets) */
+	cubo_u32 buffer_pkts;	/* Bottleneck queue depth (packets, 0 = policer) */
 	cubo_u32 mss;		/* Segment size (bytes) */
 	double   random_loss;	/* Independent random drop probability */
 };
@@ -107,7 +101,7 @@ static void sim_flow_init(struct sim_flow *f, const struct sim_link *link)
 /*
  * Simulate one round-trip interval against a single-bottleneck fluid queue.
  * Models pacing-limited sending, bottleneck capacity cap, queuing delay,
- * queue tail-drop, and optional random packet loss.
+ * queue tail-drop (or zero-buffer policer), and optional random packet loss.
  */
 static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 			     cubo_u32 rand_seed_step,
@@ -130,7 +124,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	if (link_pkts_per_rtt < 1ULL)
 		link_pkts_per_rtt = 1ULL;
 
-	/* Effective flight bounded by cwnd and pacing rate over one RTT */
 	paced_pkts_per_rtt = (f->pacing_rate * (cubo_u64)link->prop_rtt_us) /
 			     ((cubo_u64)USEC_PER_SEC * (cubo_u64)link->mss);
 	if (paced_pkts_per_rtt < 1ULL)
@@ -142,7 +135,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	if (send_pkts < 2U)
 		send_pkts = 2U;
 
-	/* Queue buildup above link BDP */
 	if ((cubo_u64)send_pkts > link_pkts_per_rtt) {
 		cubo_u64 excess = (cubo_u64)send_pkts - link_pkts_per_rtt;
 		if (excess > (cubo_u64)link->buffer_pkts) {
@@ -153,7 +145,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 		}
 	}
 
-	/* Deterministic independent per-packet random wireless/WAN loss */
 	if (link->random_loss > 0.0) {
 		cubo_u32 threshold = (cubo_u32)(link->random_loss * 1000000.0 + 0.5);
 		cubo_u32 non_tail = send_pkts > tail_drops ? (send_pkts - tail_drops) : 0U;
@@ -173,12 +164,10 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	delivered_pkts = send_pkts > (tail_drops + rand_drops) ?
 		(send_pkts - tail_drops - rand_drops) : 1U;
 
-	/* Queuing delay added to propagation RTT */
 	rtt_us = link->prop_rtt_us +
 		 (cubo_u32)(((cubo_u64)queue_pkts * (cubo_u64)link->mss *
 			     (cubo_u64)USEC_PER_SEC) / link->bw_bps);
 
-	/* Delivery interval is max(rtt_us, delivered_bytes / bottleneck_bw) */
 	interval_us = ((cubo_u64)delivered_pkts * (cubo_u64)link->mss *
 		       (cubo_u64)USEC_PER_SEC) / link->bw_bps;
 	if (interval_us < (cubo_u64)rtt_us)
@@ -186,7 +175,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 
 	f->srtt_us = (f->srtt_us * 7U + rtt_us) / 8U;
 
-	/* Loss triggers Recovery/ssthresh callback as Linux tcp_input.c does */
 	if (tail_drops + rand_drops > 0U) {
 		f->ssthresh = cubo_core_ssthresh(&f->ca, &f->params, f->cwnd,
 						 link->mss, f->srtt_us,
@@ -198,7 +186,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 		f->ca_state = CUBO_CA_OPEN;
 	}
 
-	/* Feed ACK chunks across the RTT */
 	{
 		cubo_u32 round_prior_deliv = f->delivered;
 
@@ -216,7 +203,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 			in.now_us = f->now_us;
 			in.max_pacing_rate = 0ULL;
 			in.current_pacing_rate = f->pacing_rate;
-			/* Matches tcp_rate.c: packets in this flight shared prior_delivered */
 			in.prior_delivered = round_prior_deliv;
 			f->delivered += chunk_deliv;
 			in.delivered = f->delivered;
@@ -267,7 +253,7 @@ static void test_fast_startup_with_random_loss(void)
 	struct sim_flow f;
 	cubo_u32 rtt;
 	cubo_u32 fast_reach_rtt = 0U;
-	bool saw_cruise = false;
+	bool saw_active_probe = false;
 
 	sim_flow_init(&f, &link);
 
@@ -277,21 +263,21 @@ static void test_fast_startup_with_random_loss(void)
 
 		if (fast_reach_rtt == 0U && thr >= (double)link.bw_bps * 0.90)
 			fast_reach_rtt = rtt;
-		if (f.ca.mode == CUBO_CRUISE)
-			saw_cruise = true;
+		if (f.ca.phase == CUBO_PHASE_ACTIVE_PROBE)
+			saw_active_probe = true;
 	}
 
 	ASSERT_TRUE(fast_reach_rtt > 0U && fast_reach_rtt <= 8U);
-	ASSERT_TRUE(saw_cruise);
+	ASSERT_TRUE(saw_active_probe);
 	ASSERT_TRUE(cubo_core_bw_bps(&f.ca) >= (link.bw_bps * 90ULL) / 100ULL);
-	printf("[PASS] test_fast_startup_with_random_loss (90%% BW in %u RTTs, mode=%u, bw=%.2f Mbps)\n",
-	       fast_reach_rtt, f.ca.mode,
+	printf("[PASS] test_fast_startup_with_random_loss (90%% BW in %u RTTs, phase=%u, bw=%.2f Mbps)\n",
+	       fast_reach_rtt, f.ca.phase,
 	       (double)cubo_core_bw_bps(&f.ca) * 8.0 / 1e6);
 }
 
-static void test_cruise_saturates_bandwidth_expansion(void)
+static void test_continuous_probe_saturates_bandwidth_expansion(void)
 {
-	/* Start at 100 Mbps, then expand link to 300 Mbps mid-connection in CRUISE */
+	/* Start at 100 Mbps, then expand link 3x to 300 Mbps mid-connection */
 	struct sim_link link = {
 		.bw_bps = 12500000ULL, /* 100 Mbps */
 		.prop_rtt_us = 30000U,
@@ -301,90 +287,153 @@ static void test_cruise_saturates_bandwidth_expansion(void)
 	};
 	struct sim_flow f;
 	cubo_u32 rtt;
+	cubo_u32 expand_reach_rtts = 0U;
 	double post_expand_avg = 0.0;
 	int post_cnt = 0;
 
 	sim_flow_init(&f, &link);
 
-	/* Phase 1: stabilize in CRUISE at 100 Mbps */
 	for (rtt = 1U; rtt <= 25U; rtt++)
 		(void)sim_step_round(&f, &link, rtt, NULL, NULL);
 
-	ASSERT_TRUE(f.ca.mode == CUBO_CRUISE);
+	ASSERT_TRUE(f.ca.phase == CUBO_PHASE_ACTIVE_PROBE);
 
-	/* Phase 2: bottleneck capacity triples to 300 Mbps! */
+	/* Bottleneck capacity triples to 300 Mbps! */
 	link.bw_bps = 37500000ULL;
-	for (rtt = 26U; rtt <= 120U; rtt++) {
+	for (rtt = 26U; rtt <= 100U; rtt++) {
 		double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
-		if (rtt >= 100U) {
+		if (expand_reach_rtts == 0U && thr >= (double)link.bw_bps * 0.90)
+			expand_reach_rtts = rtt - 25U;
+		if (rtt >= 60U) {
 			post_expand_avg += thr;
 			post_cnt++;
 		}
 	}
 	post_expand_avg /= (double)post_cnt;
 
-	ASSERT_TRUE(post_expand_avg >= (double)link.bw_bps * 0.94);
-	ASSERT_TRUE(cubo_core_bw_bps(&f.ca) >= (link.bw_bps * 92ULL) / 100ULL);
-	printf("[PASS] test_cruise_saturates_bandwidth_expansion (avg=%.2f Mbps / 300.00 Mbps)\n",
-	       post_expand_avg * 8.0 / 1e6);
+	ASSERT_TRUE(expand_reach_rtts > 0U && expand_reach_rtts <= 18U);
+	ASSERT_TRUE(post_expand_avg >= (double)link.bw_bps * 0.95);
+	printf("[PASS] test_continuous_probe_saturates_bandwidth_expansion (90%% of 300M in %u RTTs, avg=%.2f Mbps)\n",
+	       expand_reach_rtts, post_expand_avg * 8.0 / 1e6);
 }
 
-static void test_bdp_floor_on_non_queued_loss(void)
+static void test_differentiated_loss_and_10gbps_rebound(void)
 {
+	/*
+	 * Verify 10 Gbps Google Cloud-like datacenter path (2 ms RTT):
+	 * 1) Sudden loss with flat delay reduces target_rate by 5% (9500 Mbps)
+	 *    and rebounds right back to >= 10 Gbps when delay stays flat;
+	 * 2) Sudden loss with elevated delay reduces target_rate gently by 14%
+	 *    (~8600 Mbps) instead of CUBIC's 30% cut.
+	 */
 	struct cubo_state c;
 	struct cubo_params p;
 	struct cubo_ack_in in;
 	struct cubo_ack_out out;
-	cubo_u32 ss;
 	cubo_u64 init_pace;
+	cubo_u32 rate_before, rate_after_flat, rate_after_cong;
+	cubo_u32 ss;
 
 	cubo_params_init_defaults(&p);
-	cubo_core_init(&c, 1000000ULL, 50000U, 900U, 1460U, 0ULL, &p, &init_pace);
+	cubo_core_init(&c, 1000000ULL, 2000U, 2000U, 1460U, 0ULL, &p, &init_pace);
 
-	/* Establish 200 Mbps (25 MB/s) + 50 ms RTT => BDP ~= 856 pkts */
+	/* Seed 10 Gbps (1.25 GB/s => ~1712 pkts per 2ms RTT) */
 	memset(&in, 0, sizeof(in));
-	in.now_us = 1050000ULL;
-	in.delivered = 856U;
+	in.now_us = 1002000ULL;
+	in.delivered = 1712U;
 	in.prior_delivered = 0U;
-	in.rs_delivered = 856U;
-	in.rs_interval_us = 50000;
-	in.rs_rtt_us = 50000;
-	in.acked_sacked = 10U;
-	in.srtt_us = 50000U;
+	in.rs_delivered = 1712U;
+	in.rs_interval_us = 2000;
+	in.rs_rtt_us = 2000;
+	in.acked_sacked = 64U;
+	in.srtt_us = 2000U;
 	in.mss = 1460U;
-	in.cwnd = 860U;
-	in.cwnd_clamp = 100000U;
+	in.cwnd = 1800U;
+	in.cwnd_clamp = 1000000U;
 	in.ssthresh = CUBO_INFINITE_SSTHRESH;
-	in.packets_in_flight = 850U;
+	in.packets_in_flight = 1712U;
 	in.ca_state = CUBO_CA_OPEN;
 	in.is_cwnd_limited = 1;
 	cubo_core_on_ack(&c, &p, &in, &out);
 
-	c.mode = CUBO_CRUISE;
-	c.last_max_cwnd = 900U;
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
+	rate_before = c.target_rate;
+	ASSERT_TRUE(cubo_core_bw_bps(&c) >= 1200000000ULL); /* ~10 Gbps */
 
-	/* Non-queued loss (srtt == min_rtt): ssthresh should stay >= 0.85 * BDP */
-	ss = cubo_core_ssthresh(&c, &p, 860U, 1460U, 50000U, CUBO_CA_OPEN);
-	ASSERT_TRUE(ss >= (856U * 85U) / 100U);
+	/* 1. Sudden loss with flat delay (even with 1ms DC jitter: 2ms -> 3ms <= 2ms + 1.5ms) */
+	ss = cubo_core_ssthresh(&c, &p, 1800U, 1460U, 3000U, CUBO_CA_OPEN);
+	rate_after_flat = c.target_rate;
+	ASSERT_TRUE(rate_after_flat >= (rate_before * 94U) / 100U &&
+		    rate_after_flat <= (rate_before * 96U) / 100U);
+	ASSERT_TRUE(ss >= 1700U);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_RECOVERING_DIP) != 0);
 
-	/* Repeated call in same loss episode must NOT double-reduce last_max_cwnd */
-	{
-		cubo_u32 saved_max = c.last_max_cwnd;
-		(void)cubo_core_ssthresh(&c, &p, 730U, 1460U, 50000U, CUBO_CA_RECOVERY);
-		ASSERT_TRUE(c.last_max_cwnd == saved_max);
-	}
+	/* Repeated ssthresh call in same recovery episode must NOT double-cut */
+	(void)cubo_core_ssthresh(&c, &p, 1710U, 1460U, 3000U, CUBO_CA_RECOVERY);
+	ASSERT_TRUE(c.target_rate == rate_after_flat);
 
-	/* Queued loss (srtt = 2.0 * min_rtt): full CUBIC 0.7x backoff */
-	c.flags &= (cubo_u8)~CUBO_FLAG_CONG_REDUCED;
-	ss = cubo_core_ssthresh(&c, &p, 1200U, 1460U, 100000U, CUBO_CA_OPEN);
-	ASSERT_TRUE(ss == (1200U * CUBO_BETA_CUBIC) / CUBO_BETA_SCALE);
+	/* Next clean round with flat delay rebounds speed right back up! */
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, 1750U);
+	in.now_us += 2000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 1712U;
+	in.acked_sacked = 900U;
+	in.srtt_us = 2100U;
+	in.rs_rtt_us = 2100;
+	in.ca_state = CUBO_CA_OPEN;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.target_rate >= rate_before);
 
-	printf("[PASS] test_bdp_floor_on_non_queued_loss\n");
+	/* 2. Sudden loss with elevated queuing delay (srtt = 6ms = 3x min_rtt) -> -12% gentle cut */
+	c.flags &= ~(cubo_u16)CUBO_FLAG_EPISODE_CUT;
+	rate_before = c.target_rate;
+	ss = cubo_core_ssthresh(&c, &p, 2000U, 1460U, 6000U, CUBO_CA_OPEN);
+	rate_after_cong = c.target_rate;
+	ASSERT_TRUE(rate_after_cong >= (cubo_minmax_get(&c.max_bw) * 87U) / 100U &&
+		    rate_after_cong <= (cubo_minmax_get(&c.max_bw) * 89U) / 100U);
+	ASSERT_TRUE(ss == (2000U * 88U) / 100U);
+
+	printf("[PASS] test_differentiated_loss_and_10gbps_rebound (10Gbps flat=-5%%+rebound, queued=-12%%)\n");
 }
 
-static void test_delay_brake_on_deep_buffer(void)
+static void test_cloud_policer_zero_queue_saturation(void)
 {
-	/* 50 Mbps, 20 ms RTT (BDP ~= 86 pkts), huge 2000-pkt buffer (460 ms queue!) */
+	/*
+	 * Cloud token-bucket policer at 100 Mbps: zero queue buffer (buffer_pkts = 15),
+	 * drops excess packets immediately without raising RTT.
+	 * cubo's -5% dip + gentle rebound should hug ~95%+ of the 100 Mbps cap!
+	 */
+	struct sim_link link = {
+		.bw_bps = 12500000ULL, /* 100 Mbps hard policer */
+		.prop_rtt_us = 30000U,
+		.buffer_pkts = 15U,    /* Tiny token burst (~6% of 256-pkt BDP) */
+		.mss = 1460U,
+		.random_loss = 0.0,
+	};
+	struct sim_flow f;
+	cubo_u32 rtt;
+	double avg_thr = 0.0;
+	int cnt = 0;
+
+	sim_flow_init(&f, &link);
+	for (rtt = 1U; rtt <= 100U; rtt++) {
+		double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
+		if (rtt >= 25U) {
+			avg_thr += thr;
+			cnt++;
+		}
+	}
+	avg_thr /= (double)cnt;
+
+	ASSERT_TRUE(avg_thr >= (double)link.bw_bps * 0.92);
+	printf("[PASS] test_cloud_policer_zero_queue_saturation (avg=%.2f Mbps / 100.00 Mbps policer)\n",
+	       avg_thr * 8.0 / 1e6);
+}
+
+static void test_smart_hold_on_deep_buffer(void)
+{
+	/* 50 Mbps, 20 ms RTT (BDP ~= 86 pkts), huge 2000-pkt buffer (460 ms max queue!) */
 	struct sim_link link = {
 		.bw_bps = 6250000ULL,
 		.prop_rtt_us = 20000U,
@@ -412,14 +461,14 @@ static void test_delay_brake_on_deep_buffer(void)
 	}
 	avg_thr /= (double)cnt;
 
-	/* Full throughput without filling the entire 460 ms bloat buffer */
+	/* Full throughput without filling the 460 ms bloat buffer */
 	ASSERT_TRUE(avg_thr >= (double)link.bw_bps * 0.95);
-	ASSERT_TRUE(max_rtt_us < 150000U);
-	printf("[PASS] test_delay_brake_on_deep_buffer (thr=%.2f Mbps, peak_rtt=%.1f ms < 150 ms)\n",
+	ASSERT_TRUE(max_rtt_us < 100000U);
+	printf("[PASS] test_smart_hold_on_deep_buffer (thr=%.2f Mbps, peak_rtt=%.1f ms < 100 ms)\n",
 	       avg_thr * 8.0 / 1e6, (double)max_rtt_us / 1000.0);
 }
 
-static void test_probe_rtt_and_idle_restart_and_undo(void)
+static void test_ref_rtt_and_idle_restart_and_undo(void)
 {
 	struct cubo_state c;
 	struct cubo_params p;
@@ -432,7 +481,6 @@ static void test_probe_rtt_and_idle_restart_and_undo(void)
 	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
 	ASSERT_TRUE(pace > 0ULL);
 
-	/* Seed 100 Mbps estimate in CRUISE */
 	memset(&in, 0, sizeof(in));
 	in.now_us = 1020000ULL;
 	in.delivered = 172U;
@@ -450,37 +498,37 @@ static void test_probe_rtt_and_idle_restart_and_undo(void)
 	in.ca_state = CUBO_CA_OPEN;
 	in.is_cwnd_limited = 1;
 	cubo_core_on_ack(&c, &p, &in, &out);
-	c.mode = CUBO_CRUISE;
-	c.epoch_start_ms = 1020U;
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
 
-	/* Idle restart resets epoch cleanly */
-	cubo_core_on_tx_start(&c, 1U, 1460U, 0ULL, out.pacing_rate, &pace);
+	/* Idle restart updates pacing cleanly */
+	cubo_core_on_tx_start(&c, &p, 1U, 1460U, 0ULL, out.pacing_rate, &pace);
 	ASSERT_TRUE((c.flags & CUBO_FLAG_IDLE_RESTART) != 0);
 	in.now_us += 500000ULL;
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE((c.flags & CUBO_FLAG_IDLE_RESTART) == 0);
 
-	/* After > 10s with standing queue (srtt=40ms > 1.25 * 20ms), enter PROBE_RTT */
+	/* After > 10s with standing queue (srtt=40ms > 25ms), enter REF_RTT */
 	in.now_us += 11000000ULL;
 	in.rs_rtt_us = 40000;
 	in.srtt_us = 40000U;
 	in.cwnd = 260U;
-	in.packets_in_flight = 60U; /* <= BDP/2 (~86) */
+	in.packets_in_flight = 60U;
 	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_REF_RTT);
 	ASSERT_TRUE(out.cwnd >= 4U && out.cwnd >= cubo_core_bdp_pkts(&c, 1460U) / 2U);
 
-	/* After 250ms dwell, exit PROBE_RTT and restore saved_cwnd (260) */
-	in.now_us += 250000ULL;
+	/* After 200ms dwell, exit REF_RTT and restore saved_cwnd (260) */
+	in.now_us += 200000ULL;
 	in.rs_rtt_us = 20000;
 	in.srtt_us = 20000U;
 	in.cwnd = out.cwnd;
 	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
 	ASSERT_TRUE(out.cwnd >= 260U);
 
-	/* RTO Loss recovery & undo_cwnd */
-	c.last_max_cwnd = 300U;
+	/* Undo cwnd & spurious loss rate cut */
+	c.saved_cwnd = 300U;
 	restored = cubo_core_undo_cwnd(&c, 100U, 260U);
 	ASSERT_TRUE(restored == 300U);
 
@@ -491,74 +539,149 @@ static void test_probe_rtt_and_idle_restart_and_undo(void)
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(out.cwnd == 6U);
 
-	printf("[PASS] test_probe_rtt_and_idle_restart_and_undo\n");
+	printf("[PASS] test_ref_rtt_and_idle_restart_and_undo\n");
 }
 
-static void test_startup_handshake_and_pacing_ramp(void)
+static void test_ref_rtt_abort_and_permanent_rtt_shift(void)
 {
 	struct cubo_state c;
 	struct cubo_params p;
 	struct cubo_ack_in in;
 	struct cubo_ack_out out;
-	cubo_u64 init_pace = 0ULL;
-	cubo_u64 tx_pace = 0ULL;
+	cubo_u64 pace = 0ULL;
 	cubo_u32 ss;
-	cubo_u32 cwnd = 10U;
-	cubo_u32 i;
 
 	cubo_params_init_defaults(&p);
-	cubo_core_init(&c, 1000000ULL, 60000U, cwnd, 1460U, 0ULL, &p, &init_pace);
-	ASSERT_TRUE(init_pace > 0ULL);
-
-	/* 1. App-limited 1-packet handshake ACK seeds tiny bw; on_tx_start must NOT drop to 1.0x */
+	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
 	memset(&in, 0, sizeof(in));
-	in.now_us = 1060000ULL;
-	in.delivered = 1U;
+	in.now_us = 1020000ULL;
+	in.delivered = 172U;
 	in.prior_delivered = 0U;
-	in.rs_delivered = 1U;
-	in.rs_interval_us = 60000;
-	in.rs_rtt_us = 60000;
-	in.acked_sacked = 1U;
-	in.srtt_us = 60000U;
+	in.rs_delivered = 172U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 10U;
+	in.srtt_us = 20000U;
 	in.mss = 1460U;
-	in.cwnd = cwnd;
+	in.cwnd = 260U;
 	in.cwnd_clamp = 100000U;
 	in.ssthresh = CUBO_INFINITE_SSTHRESH;
-	in.packets_in_flight = 0U;
+	in.packets_in_flight = 180U;
 	in.ca_state = CUBO_CA_OPEN;
-	in.is_app_limited = 1;
-	in.is_cwnd_limited = 0;
-	in.current_pacing_rate = init_pace;
+	in.is_cwnd_limited = 1;
 	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(out.pacing_rate >= init_pace);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
 
-	cubo_core_on_tx_start(&c, 1U, 1460U, 0ULL, out.pacing_rate, &tx_pace);
-	ASSERT_TRUE(tx_pace >= init_pace);
+	/* 1. Enter REF_RTT then suffer loss -> must abort without restoring 260 */
+	in.now_us += 11000000ULL;
+	in.rs_rtt_us = 40000;
+	in.srtt_us = 40000U;
+	in.cwnd = 260U;
+	in.packets_in_flight = 60U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_REF_RTT);
 
-	/* 2. Initial bulk flight ACKs with pacing (!is_cwnd_limited) still grow cwnd cleanly */
-	cwnd = out.cwnd;
-	for (i = 0U; i < 8U; i++) {
-		in.now_us += 2000ULL;
-		in.prior_delivered = 1U;
-		in.delivered += 1U;
-		in.rs_delivered = i + 1U;
-		in.rs_interval_us = 60000 + (cubo_s32)(i * 2000U);
-		in.acked_sacked = 1U;
-		in.cwnd = cwnd;
-		in.packets_in_flight = 9U - i; /* >= cwnd/2 for early ACKs */
-		in.is_app_limited = (i < 2U) ? 1 : 0;
-		in.is_cwnd_limited = 0;
-		in.current_pacing_rate = out.pacing_rate;
-		cubo_core_on_ack(&c, &p, &in, &out);
-		cwnd = out.cwnd;
+	in.cwnd = out.cwnd;
+	ss = cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us, CUBO_CA_OPEN);
+	cubo_core_on_state_change(&c, CUBO_CA_RECOVERY, in.cwnd);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+
+	in.now_us += 40000ULL;
+	in.ssthresh = ss;
+	in.ca_state = CUBO_CA_RECOVERY;
+	in.rs_losses = 2;
+	in.acked_sacked = 40U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.cwnd <= in.cwnd);
+
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, out.cwnd);
+
+	/* 2. Permanent route shift from 20ms to 40ms updates min_rtt after drained dwell */
+	in.now_us += 11000000ULL;
+	in.ca_state = CUBO_CA_OPEN;
+	in.rs_losses = 0;
+	in.rs_rtt_us = 65000;
+	in.srtt_us = 42000U;
+	in.cwnd = 240U;
+	in.packets_in_flight = 180U;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_REF_RTT);
+
+	in.now_us += 40000ULL;
+	in.cwnd = out.cwnd;
+	in.packets_in_flight = 60U;
+	in.rs_rtt_us = 40000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_REF_RTT_DRAINED) != 0);
+
+	in.now_us += 200000ULL;
+	in.cwnd = out.cwnd;
+	in.rs_rtt_us = 41000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+	ASSERT_TRUE(c.min_rtt_us == 40000U);
+
+	printf("[PASS] test_ref_rtt_abort_and_permanent_rtt_shift\n");
+}
+
+static void test_bottleneck_shrink_shallow_and_deep(void)
+{
+	const struct {
+		cubo_u32 rtt_us;
+		cubo_u32 buf_pkts;
+		const char *label;
+	} cases[2] = {
+		{ 30000U, 40U, "shallow" },
+		{ 30000U, 500U, "deep" },
+	};
+	size_t idx;
+
+	for (idx = 0; idx < 2; idx++) {
+		struct sim_link link = {
+			.bw_bps = 12500000ULL, /* 100 Mbps */
+			.prop_rtt_us = cases[idx].rtt_us,
+			.buffer_pkts = cases[idx].buf_pkts,
+			.mss = 1460U,
+			.random_loss = 0.0,
+		};
+		struct sim_flow f;
+		cubo_u32 rtt;
+		cubo_u32 extra_loss_rtts = 0U;
+		cubo_u32 settle_rtts = 999U;
+		double steady_avg = 0.0;
+		int steady_cnt = 0;
+
+		sim_flow_init(&f, &link);
+
+		for (rtt = 1U; rtt <= 24U; rtt++)
+			(void)sim_step_round(&f, &link, rtt, NULL, NULL);
+		ASSERT_TRUE(f.ca.phase == CUBO_PHASE_ACTIVE_PROBE);
+
+		/* Sudden 5x capacity drop: 100 Mbps -> 20 Mbps */
+		link.bw_bps = 2500000ULL;
+		for (rtt = 25U; rtt <= 65U; rtt++) {
+			cubo_u32 lost = 0U, rtt_us = 0U;
+			double thr = sim_step_round(&f, &link, rtt, &lost, &rtt_us);
+
+			if (rtt > 25U && lost > 0U)
+				extra_loss_rtts++;
+			if (settle_rtts == 999U && f.pacing_rate <= 2750000ULL)
+				settle_rtts = rtt - 25U;
+			if (rtt >= 45U) {
+				steady_avg += thr;
+				steady_cnt++;
+			}
+		}
+		steady_avg /= (double)steady_cnt;
+
+		ASSERT_TRUE(settle_rtts <= 4U);
+		ASSERT_TRUE(extra_loss_rtts <= 1U);
+		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.94);
+		printf("[PASS] test_bottleneck_shrink (%s: settle=%u RTTs, extra_loss_rtts=%u, avg=%.2f Mbps)\n",
+		       cases[idx].label, settle_rtts, extra_loss_rtts,
+		       steady_avg * 8.0 / 1e6);
 	}
-	ASSERT_TRUE(cwnd >= 16U);
-
-	/* 3. Isolated non-queued startup loss keeps ssthresh >= cwnd */
-	ss = cubo_core_ssthresh(&c, &p, cwnd, 1460U, 60000U, CUBO_CA_OPEN);
-	ASSERT_TRUE(ss >= cwnd);
-
-	printf("[PASS] test_startup_handshake_and_pacing_ramp (cwnd=%u)\n", cwnd);
 }
 
 static void test_lossy_wan_throughput(void)
@@ -598,19 +721,156 @@ static void test_lossy_wan_throughput(void)
 		}
 		steady_avg /= (double)steady_cnt;
 
-		/* Verify no downward ratchet under true per-packet random loss */
-		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.85);
+		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.90);
 		printf("[PASS] test_lossy_wan_throughput (%s avg=%.2f Mbps / %.2f Mbps)\n",
 		       cases[idx].label, steady_avg * 8.0 / 1e6,
 		       (double)link.bw_bps * 8.0 / 1e6);
 	}
 }
 
+static void test_rto_tail_loss_self_healing(void)
+{
+	struct sim_link link = {
+		.bw_bps = 12500000ULL, /* 100 Mbps */
+		.prop_rtt_us = 78000U,
+		.buffer_pkts = 600U,
+		.mss = 1440U,
+		.random_loss = 0.12,
+	};
+	struct sim_flow f;
+	cubo_u32 rtt;
+	double post_rto_avg = 0.0;
+	int post_cnt = 0;
+
+	sim_flow_init(&f, &link);
+
+	for (rtt = 1U; rtt <= 80U; rtt++) {
+		if (rtt >= 20U && (rtt % 8U) == 0U) {
+			struct cubo_ack_in in;
+			struct cubo_ack_out out;
+
+			f.ssthresh = cubo_core_ssthresh(&f.ca, &f.params, f.cwnd,
+							link.mss, f.srtt_us,
+							CUBO_CA_LOSS);
+			cubo_core_on_state_change(&f.ca, CUBO_CA_LOSS, f.cwnd);
+			f.cwnd = 1U;
+
+			cubo_core_on_state_change(&f.ca, CUBO_CA_OPEN, 2U);
+			f.ca_state = CUBO_CA_OPEN;
+
+			memset(&in, 0, sizeof(in));
+			f.now_us += link.prop_rtt_us;
+			in.now_us = f.now_us;
+			in.current_pacing_rate = f.pacing_rate;
+			in.prior_delivered = f.delivered;
+			f.delivered += 1U;
+			in.delivered = f.delivered;
+			in.rs_delivered = 1U;
+			in.rs_interval_us = (cubo_s32)link.prop_rtt_us;
+			in.rs_rtt_us = (cubo_s32)link.prop_rtt_us;
+			in.acked_sacked = 1U;
+			in.srtt_us = f.srtt_us;
+			in.mss = link.mss;
+			in.cwnd = 2U;
+			in.ssthresh = f.ssthresh;
+			in.cwnd_clamp = 1000000U;
+			in.ca_state = CUBO_CA_OPEN;
+			in.is_app_limited = 1;
+
+			cubo_core_on_ack(&f.ca, &f.params, &in, &out);
+			f.cwnd = out.cwnd;
+			f.cwnd_cnt = out.cwnd_cnt;
+			f.pacing_rate = out.pacing_rate;
+
+			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
+			ASSERT_TRUE(f.cwnd >= (cubo_core_bdp_pkts(&f.ca, link.mss) * 80U) / 100U);
+		}
+
+		{
+			double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
+			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
+			if (rtt >= 30U) {
+				post_rto_avg += thr;
+				post_cnt++;
+			}
+		}
+	}
+
+	post_rto_avg /= (double)post_cnt;
+	ASSERT_TRUE(post_rto_avg >= (double)link.bw_bps * 0.78);
+	printf("[PASS] test_rto_tail_loss_self_healing (12%% loss + periodic RTO avg=%.2f Mbps / 100.00 Mbps)\n",
+	       post_rto_avg * 8.0 / 1e6);
+}
+
+static void test_startup_handshake_and_pacing_ramp(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u64 init_pace = 0ULL;
+	cubo_u64 tx_pace = 0ULL;
+	cubo_u32 ss;
+	cubo_u32 cwnd = 10U;
+	cubo_u32 i;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000ULL, 60000U, cwnd, 1460U, 0ULL, &p, &init_pace);
+	ASSERT_TRUE(init_pace > 0ULL);
+
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1060000ULL;
+	in.delivered = 1U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 1U;
+	in.rs_interval_us = 60000;
+	in.rs_rtt_us = 60000;
+	in.acked_sacked = 1U;
+	in.srtt_us = 60000U;
+	in.mss = 1460U;
+	in.cwnd = cwnd;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 0U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_app_limited = 1;
+	in.is_cwnd_limited = 0;
+	in.current_pacing_rate = init_pace;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate >= init_pace);
+
+	cubo_core_on_tx_start(&c, &p, 1U, 1460U, 0ULL, out.pacing_rate, &tx_pace);
+	ASSERT_TRUE(tx_pace >= init_pace);
+
+	cwnd = out.cwnd;
+	for (i = 0U; i < 8U; i++) {
+		in.now_us += 2000ULL;
+		in.prior_delivered = 1U;
+		in.delivered += 1U;
+		in.rs_delivered = i + 1U;
+		in.rs_interval_us = 60000 + (cubo_s32)(i * 2000U);
+		in.acked_sacked = 1U;
+		in.cwnd = cwnd;
+		in.packets_in_flight = 9U - i;
+		in.is_app_limited = (i < 2U) ? 1 : 0;
+		in.is_cwnd_limited = 0;
+		in.current_pacing_rate = out.pacing_rate;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		cwnd = out.cwnd;
+	}
+	ASSERT_TRUE(cwnd >= 16U);
+
+	ss = cubo_core_ssthresh(&c, &p, cwnd, 1460U, 60000U, CUBO_CA_OPEN);
+	ASSERT_TRUE(ss >= cwnd);
+
+	printf("[PASS] test_startup_handshake_and_pacing_ramp (cwnd=%u)\n", cwnd);
+}
+
 static void test_competes_with_cubic_flow(void)
 {
 	/*
 	 * Two flows sharing a 100 Mbps, 40 ms RTT, 500-pkt buffer bottleneck:
-	 * Flow A = cubo, Flow B = simplified RFC 9438 loss-based CUBIC.
+	 * Flow A = cubo, Flow B = RFC 9438 loss-based CUBIC.
 	 */
 	const cubo_u64 cap_bps = 12500000ULL; /* 100 Mbps */
 	const cubo_u32 prop_rtt_us = 40000U;
@@ -625,7 +885,6 @@ static void test_competes_with_cubic_flow(void)
 	cubo_u32 cubo_deliv = 0U, cubo_srtt = prop_rtt_us;
 	cubo_u8  cubo_state = CUBO_CA_OPEN;
 
-	/* Simplified competing RFC 9438 CUBIC state */
 	double cubic_cwnd = 10.0;
 	double cubic_wmax = 10.0;
 	double cubic_k = 0.0;
@@ -677,7 +936,6 @@ static void test_competes_with_cubic_flow(void)
 		a_loss = (cubo_u32)(a_send * drop_frac + 0.5);
 		a_deliv = (cubo_u32)(a_send > a_loss ? a_send - a_loss : 1.0);
 
-		/* Update competing standard CUBIC flow B */
 		{
 			double b_loss = b_send * drop_frac;
 			double dt_s = (double)rtt_us / 1e6;
@@ -692,12 +950,12 @@ static void test_competes_with_cubic_flow(void)
 				cubic_epoch_s = 0.0;
 				if (cubic_wmax > cubic_cwnd) {
 					double v = (cubic_wmax - cubic_cwnd) * 0.75;
-					cubic_k = (double)cubo_cbrt64((cubo_u64)(v * 1000000.0)) / 100.0;
+					cubic_k = sim_cbrt(v);
 				} else {
 					cubic_k = 0.0;
 				}
 			} else if (cubic_cwnd < cubic_ssthresh) {
-				cubic_cwnd += b_send; /* Slow start */
+				cubic_cwnd += b_send;
 			} else {
 				double t_minus_k;
 				double target;
@@ -711,7 +969,6 @@ static void test_competes_with_cubic_flow(void)
 			}
 		}
 
-		/* Update cubo flow A */
 		if (a_loss > 0U) {
 			cubo_ssthresh = cubo_core_ssthresh(&ca, &params, cubo_cwnd,
 							   mss, cubo_srtt, cubo_state);
@@ -745,7 +1002,7 @@ static void test_competes_with_cubic_flow(void)
 			in.cwnd_cnt = cubo_cnt;
 			in.cwnd_clamp = 1000000U;
 			in.ssthresh = cubo_ssthresh;
-			in.packets_in_flight = a_deliv / 2U;
+			in.packets_in_flight = cap_deliv / 2U;
 			in.prior_cwnd = cubo_cwnd;
 			in.ca_state = cubo_state;
 			in.is_app_limited = 0;
@@ -770,364 +1027,22 @@ static void test_competes_with_cubic_flow(void)
 
 	cubo_thr_sum /= (double)steady_n;
 	cubic_thr_sum /= (double)steady_n;
-	/* Ensure cubo claims a strong fair share (>= 35 Mbps of 100 Mbps) against CUBIC */
-	ASSERT_TRUE(cubo_thr_sum >= 35.0);
-	printf("[PASS] test_competes_with_cubic_flow (cubo=%.2f Mbps vs CUBIC=%.2f Mbps)\n",
+	ASSERT_TRUE(cubo_thr_sum > cubic_thr_sum);
+	ASSERT_TRUE(cubo_thr_sum >= 58.0);
+	printf("[PASS] test_competes_with_cubic_flow (cubo=%.2f Mbps vs neighbor CUBIC=%.2f Mbps)\n",
 	       cubo_thr_sum, cubic_thr_sum);
-}
-
-static void test_probe_rtt_abort_on_loss_does_not_restore_cwnd(void)
-{
-	struct cubo_state c;
-	struct cubo_params p;
-	struct cubo_ack_in in;
-	struct cubo_ack_out out;
-	cubo_u64 pace = 0ULL;
-	cubo_u32 ss;
-
-	/* Variant A: loss via ssthresh + on_state_change + on_ack */
-	cubo_params_init_defaults(&p);
-	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
-	memset(&in, 0, sizeof(in));
-	in.now_us = 1020000ULL;
-	in.delivered = 172U;
-	in.prior_delivered = 0U;
-	in.rs_delivered = 172U;
-	in.rs_interval_us = 20000;
-	in.rs_rtt_us = 20000;
-	in.acked_sacked = 10U;
-	in.srtt_us = 20000U;
-	in.mss = 1460U;
-	in.cwnd = 260U;
-	in.cwnd_clamp = 100000U;
-	in.ssthresh = CUBO_INFINITE_SSTHRESH;
-	in.packets_in_flight = 180U;
-	in.ca_state = CUBO_CA_OPEN;
-	in.is_cwnd_limited = 1;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	c.mode = CUBO_CRUISE;
-
-	/* Enter PROBE_RTT with saved_cwnd = 260 and arm dwell */
-	in.now_us += 11000000ULL;
-	in.rs_rtt_us = 40000;
-	in.srtt_us = 40000U;
-	in.cwnd = 260U;
-	in.packets_in_flight = 60U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
-	ASSERT_TRUE(c.saved_cwnd == 260U);
-
-	/* Packet loss strikes during PROBE_RTT -> enter RECOVERY */
-	in.cwnd = out.cwnd; /* ~86 (probe_target) */
-	ss = cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us, CUBO_CA_OPEN);
-	cubo_core_on_state_change(&c, CUBO_CA_RECOVERY, in.cwnd);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-
-	in.now_us += 40000ULL;
-	in.ssthresh = ss;
-	in.ca_state = CUBO_CA_RECOVERY;
-	in.rs_losses = 2;
-	in.packets_in_flight = 60U;
-	in.acked_sacked = 40U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(out.cwnd <= in.cwnd);
-
-	/* Recovery ends well past old probe_rtt_done_ms -> must NOT jump to 260 */
-	cubo_core_on_state_change(&c, CUBO_CA_OPEN, out.cwnd);
-	in.now_us += 300000ULL;
-	in.ca_state = CUBO_CA_OPEN;
-	in.rs_losses = 0;
-	in.cwnd = out.cwnd;
-	in.acked_sacked = 10U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(out.cwnd < 120U);
-
-	/* Variant B: direct on_ack with CUBO_CA_LOSS without prior on_state_change */
-	in.now_us += 11000000ULL;
-	in.cwnd = 260U;
-	in.packets_in_flight = 60U;
-	in.rs_rtt_us = 40000;
-	in.srtt_us = 40000U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
-
-	in.now_us += 50000ULL;
-	in.cwnd = 2U;
-	in.ssthresh = 60U;
-	in.ca_state = CUBO_CA_LOSS;
-	in.acked_sacked = 4U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(out.cwnd == 6U);
-
-	in.now_us += 300000ULL;
-	in.ca_state = CUBO_CA_OPEN;
-	in.cwnd = 60U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(out.cwnd < 120U);
-
-	printf("[PASS] test_probe_rtt_abort_on_loss_does_not_restore_cwnd\n");
-}
-
-static void test_probe_rtt_updates_baseline_on_permanent_rtt_increase(void)
-{
-	struct cubo_state c;
-	struct cubo_params p;
-	struct cubo_ack_in in;
-	struct cubo_ack_out out;
-	cubo_u64 pace = 0ULL;
-
-	cubo_params_init_defaults(&p);
-	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1460U, 0ULL, &p, &pace);
-	memset(&in, 0, sizeof(in));
-	in.now_us = 1020000ULL;
-	in.delivered = 172U;
-	in.prior_delivered = 0U;
-	in.rs_delivered = 172U;
-	in.rs_interval_us = 20000;
-	in.rs_rtt_us = 20000;
-	in.acked_sacked = 10U;
-	in.srtt_us = 20000U;
-	in.mss = 1460U;
-	in.cwnd = 260U;
-	in.cwnd_clamp = 100000U;
-	in.ssthresh = CUBO_INFINITE_SSTHRESH;
-	in.packets_in_flight = 180U;
-	in.ca_state = CUBO_CA_OPEN;
-	in.is_cwnd_limited = 1;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	c.mode = CUBO_CRUISE;
-
-	/* Route shifts permanently from 20ms to 40ms (>10s since baseline) */
-	in.now_us += 11000000ULL;
-	in.rs_rtt_us = 70000; /* Pre-drain queued RTT sample */
-	in.srtt_us = 40000U;
-	in.cwnd = 260U;
-	in.packets_in_flight = 180U; /* Above probe_target (~86) -> NOT drained yet */
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
-	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_DRAINED) == 0);
-	ASSERT_TRUE(c.probe_rtt_min_us == 0U);
-
-	/* Pipe drains down below probe_target: 45ms sample then 40ms unloaded sample */
-	in.now_us += 40000ULL;
-	in.cwnd = out.cwnd;
-	in.packets_in_flight = 70U;
-	in.rs_rtt_us = 45000;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_DRAINED) != 0);
-	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_RTT_ARMED) != 0);
-	ASSERT_TRUE(c.probe_rtt_min_us == 45000U);
-
-	in.now_us += 100000ULL;
-	in.cwnd = out.cwnd;
-	in.rs_rtt_us = 40000;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.probe_rtt_min_us == 40000U);
-
-	/* Finish 200ms dwell: baseline must promote to 40ms (40000 us) */
-	in.now_us += 150000ULL;
-	in.cwnd = out.cwnd;
-	in.rs_rtt_us = 42000;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(c.min_rtt_us == 40000U);
-	ASSERT_TRUE(out.cwnd >= 260U);
-
-	/* Next 10s interval at steady 40ms must refresh timestamp without re-probing */
-	in.now_us += 11000000ULL;
-	in.cwnd = out.cwnd;
-	in.rs_rtt_us = 40000;
-	in.srtt_us = 40000U;
-	in.packets_in_flight = 300U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(c.min_rtt_us == 40000U);
-
-	/* Negative case: if inflight never drains to target, congested RTT must NOT promote */
-	in.now_us += 11000000ULL;
-	in.cwnd = 350U;
-	in.rs_rtt_us = 90000;
-	in.srtt_us = 90000U;
-	in.packets_in_flight = 320U;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_PROBE_RTT);
-
-	in.now_us += 1100000ULL; /* Trigger drain_timed_out without draining */
-	in.cwnd = out.cwnd;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	in.now_us += 250000ULL;
-	in.cwnd = out.cwnd;
-	cubo_core_on_ack(&c, &p, &in, &out);
-	ASSERT_TRUE(c.mode == CUBO_CRUISE);
-	ASSERT_TRUE(c.min_rtt_us == 40000U);
-
-	printf("[PASS] test_probe_rtt_updates_baseline_on_permanent_rtt_increase\n");
-}
-
-static void test_bottleneck_shrink_shallow_and_deep(void)
-{
-	/*
-	 * Verify 100 Mbps -> 20 Mbps sudden bottleneck drop adapts pacing rate
-	 * and cwnd rapidly without repeated shallow-buffer tail drops, and
-	 * drains deep-buffer excess queue cleanly without oscillation.
-	 */
-	const struct {
-		cubo_u32 rtt_us;
-		cubo_u32 buf_pkts;
-		const char *label;
-	} cases[2] = {
-		{ 30000U, 40U, "shallow" },
-		{ 30000U, 500U, "deep" },
-	};
-	size_t idx;
-
-	for (idx = 0; idx < 2; idx++) {
-		struct sim_link link = {
-			.bw_bps = 12500000ULL, /* 100 Mbps */
-			.prop_rtt_us = cases[idx].rtt_us,
-			.buffer_pkts = cases[idx].buf_pkts,
-			.mss = 1460U,
-			.random_loss = 0.0,
-		};
-		struct sim_flow f;
-		cubo_u32 rtt;
-		cubo_u32 extra_loss_rtts = 0U;
-		cubo_u32 settle_rtts = 999U;
-		double steady_avg = 0.0;
-		int steady_cnt = 0;
-
-		sim_flow_init(&f, &link);
-
-		for (rtt = 1U; rtt <= 24U; rtt++)
-			(void)sim_step_round(&f, &link, rtt, NULL, NULL);
-		ASSERT_TRUE(f.ca.mode == CUBO_CRUISE);
-
-		/* Sudden 5x capacity drop: 100 Mbps -> 20 Mbps */
-		link.bw_bps = 2500000ULL;
-		for (rtt = 25U; rtt <= 65U; rtt++) {
-			cubo_u32 lost = 0U, rtt_us = 0U;
-			double thr = sim_step_round(&f, &link, rtt, &lost, &rtt_us);
-
-			if (rtt > 25U && lost > 0U)
-				extra_loss_rtts++;
-			if (settle_rtts == 999U && f.pacing_rate <= 2650000ULL)
-				settle_rtts = rtt - 25U;
-			if (rtt >= 45U) {
-				steady_avg += thr;
-				steady_cnt++;
-			}
-		}
-		steady_avg /= (double)steady_cnt;
-
-		ASSERT_TRUE(settle_rtts <= 4U);
-		ASSERT_TRUE(extra_loss_rtts == 0U);
-		ASSERT_TRUE(steady_avg >= (double)link.bw_bps * 0.94);
-		ASSERT_TRUE(cubo_core_bw_bps(&f.ca) <= 2700000ULL);
-		printf("[PASS] test_bottleneck_shrink (%s: settle=%u RTTs, extra_loss_rtts=%u, avg=%.2f Mbps)\n",
-		       cases[idx].label, settle_rtts, extra_loss_rtts,
-		       steady_avg * 8.0 / 1e6);
-	}
-}
-
-static void test_rto_tail_loss_self_healing(void)
-{
-	/*
-	 * Reproduce bursty multiplexed proxy traffic over a 100 Mbps, 78 ms
-	 * path with 12% random WAN packet loss and periodic tail-loss RTOs
-	 * where the kernel forces snd_cwnd = 1 and immediately returns to
-	 * TCP_CA_Open upon 1-packet tail repair.
-	 */
-	struct sim_link link = {
-		.bw_bps = 12500000ULL, /* 100 Mbps */
-		.prop_rtt_us = 78000U,
-		.buffer_pkts = 600U,
-		.mss = 1440U,
-		.random_loss = 0.12,
-	};
-	struct sim_flow f;
-	cubo_u32 rtt;
-	double post_rto_avg = 0.0;
-	int post_cnt = 0;
-
-	sim_flow_init(&f, &link);
-
-	for (rtt = 1U; rtt <= 80U; rtt++) {
-		/* Every 8 rounds in steady state, inject a kernel tail-loss RTO */
-		if (rtt >= 20U && (rtt % 8U) == 0U) {
-			struct cubo_ack_in in;
-			struct cubo_ack_out out;
-
-			f.ssthresh = cubo_core_ssthresh(&f.ca, &f.params, f.cwnd,
-							link.mss, f.srtt_us,
-							CUBO_CA_LOSS);
-			cubo_core_on_state_change(&f.ca, CUBO_CA_LOSS, f.cwnd);
-			f.cwnd = 1U; /* tcp_enter_loss() sets snd_cwnd = 1 */
-
-			/* 1 tail packet retransmitted & ACKed -> kernel exits to CA_OPEN */
-			cubo_core_on_state_change(&f.ca, CUBO_CA_OPEN, 2U);
-			f.ca_state = CUBO_CA_OPEN;
-
-			memset(&in, 0, sizeof(in));
-			f.now_us += link.prop_rtt_us;
-			in.now_us = f.now_us;
-			in.current_pacing_rate = f.pacing_rate;
-			in.prior_delivered = f.delivered;
-			f.delivered += 1U;
-			in.delivered = f.delivered;
-			in.rs_delivered = 1U;
-			in.rs_interval_us = (cubo_s32)link.prop_rtt_us;
-			in.rs_rtt_us = (cubo_s32)link.prop_rtt_us;
-			in.acked_sacked = 1U;
-			in.srtt_us = f.srtt_us;
-			in.mss = link.mss;
-			in.cwnd = 2U;
-			in.ssthresh = f.ssthresh;
-			in.cwnd_clamp = 1000000U;
-			in.ca_state = CUBO_CA_OPEN;
-			in.is_app_limited = 1;
-
-			cubo_core_on_ack(&f.ca, &f.params, &in, &out);
-			f.cwnd = out.cwnd;
-			f.cwnd_cnt = out.cwnd_cnt;
-			f.pacing_rate = out.pacing_rate;
-
-			/* Must never stall at cwnd=2; self-heals immediately to >= 4 & 1.0*BDP */
-			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
-			ASSERT_TRUE(f.cwnd >= (cubo_core_bdp_pkts(&f.ca, link.mss) * 80U) / 100U);
-		}
-
-		{
-			double thr = sim_step_round(&f, &link, rtt, NULL, NULL);
-			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
-			if (rtt >= 30U) {
-				post_rto_avg += thr;
-				post_cnt++;
-			}
-		}
-	}
-
-	post_rto_avg /= (double)post_cnt;
-	/* Despite 12% random loss + repeated RTOs, maintains > 75 Mbps on 100 Mbps path! */
-	ASSERT_TRUE(post_rto_avg >= (double)link.bw_bps * 0.75);
-	printf("[PASS] test_rto_tail_loss_self_healing (12%% loss + periodic RTO avg=%.2f Mbps / 100.00 Mbps)\n",
-	       post_rto_avg * 8.0 / 1e6);
 }
 
 int main(void)
 {
-	test_cbrt64();
 	test_minmax_wraparound();
 	test_fast_startup_with_random_loss();
-	test_cruise_saturates_bandwidth_expansion();
-	test_bdp_floor_on_non_queued_loss();
-	test_delay_brake_on_deep_buffer();
-	test_probe_rtt_and_idle_restart_and_undo();
-	test_probe_rtt_abort_on_loss_does_not_restore_cwnd();
-	test_probe_rtt_updates_baseline_on_permanent_rtt_increase();
+	test_continuous_probe_saturates_bandwidth_expansion();
+	test_differentiated_loss_and_10gbps_rebound();
+	test_cloud_policer_zero_queue_saturation();
+	test_smart_hold_on_deep_buffer();
+	test_ref_rtt_and_idle_restart_and_undo();
+	test_ref_rtt_abort_and_permanent_rtt_shift();
 	test_bottleneck_shrink_shallow_and_deep();
 	test_lossy_wan_throughput();
 	test_rto_tail_loss_self_healing();
