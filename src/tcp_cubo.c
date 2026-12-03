@@ -61,12 +61,12 @@ static inline void cubo_snd_cwnd_set(struct tcp_sock *tp, u32 val)
 static uint param_startup_gain __read_mostly = CUBO_FAST_GAIN;
 module_param_named(startup_gain, param_startup_gain, uint, 0644);
 MODULE_PARM_DESC(startup_gain,
-		 "Fast-start pacing/cwnd gain in 1/256 units (default 704 = 2.75x)");
+		 "Fast-start pacing/cwnd gain in 1/256 units (default 739 = 2.89x)");
 
 static uint param_probe_gain __read_mostly = CUBO_PROBE_GAIN;
 module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
-		 "Continuous active probing gain in 1/256 units (default 276 ~= 1.078x)");
+		 "Continuous active probing gain in 1/256 units (default 320 = 1.25x)");
 
 static uint param_flat_loss_pct __read_mostly = 5U;
 module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);

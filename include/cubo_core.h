@@ -27,8 +27,8 @@
 #define CUBO_BW_USEC_NUM	15625ULL
 
 /* Default algorithm gains & ratios (in 1/256 fixed-point units) */
-#define CUBO_FAST_GAIN		704U	/* 2.75x fast pipe opening */
-#define CUBO_PROBE_GAIN		276U	/* ~1.078x continuous active probing */
+#define CUBO_FAST_GAIN		739U	/* 2.89x fast pipe opening */
+#define CUBO_PROBE_GAIN		320U	/* 1.25x continuous active probing */
 #define CUBO_RECOVER_UP_GAIN	282U	/* ~1.102x quick rebound after clean round */
 #define CUBO_HOLD_GAIN		256U	/* 1.00x smart steady-pressure hold */
 #define CUBO_GENTLE_RELIEF_GAIN	244U	/* ~0.953x subtle relief on bloated queue */
@@ -130,8 +130,8 @@ struct cubo_state {
 
 /* Tunable parameters (populated from kernel module_param or defaults) */
 struct cubo_params {
-	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 704) */
-	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 276) */
+	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 739) */
+	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 320) */
 	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 5%) */
 	cubo_u32 cong_loss_pct;		/* Queued congestion loss drop % (default 14%) */
 	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 175%) */

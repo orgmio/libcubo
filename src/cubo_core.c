@@ -4,7 +4,7 @@
  *
  * Original cubo control law:
  *   1. FAST_START:
- *      Rapidly opens the pipe (2.75x gain) until delivery rate stops scaling
+ *      Rapidly opens the pipe (2.89x gain) until delivery rate stops scaling
  *      or queue-backed congestion appears, tolerating non-queued random loss.
  *   2. ACTIVE_PROBE:
  *      - Continuous upward probing whenever data is actively flowing and
@@ -859,7 +859,7 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 		 *   at least +16 MSS/RTT above cur_bw (up to ~1.22x) so small or
 		 *   dominant cubo flows both claim queue space reliably;
 		 * - When uncontested and pipe shows queuing (!delay_flat), cap
-		 *   at probe_gain * max_bw (~1.078x);
+		 *   at probe_gain * max_bw (1.25x);
 		 * - When delay is completely flat, allow ~1.15x (or ~1.28x under
 		 *   random packet loss).
 		 */
