@@ -154,11 +154,9 @@ static void cubo_handle_cong_control(struct sock *sk, const struct rate_sample *
 	in.srtt_us = tp->srtt_us >> 3;
 	in.mss = tp->mss_cache;
 	in.cwnd = cubo_snd_cwnd(tp);
-	in.cwnd_cnt = tp->snd_cwnd_cnt;
 	in.cwnd_clamp = tp->snd_cwnd_clamp;
 	in.ssthresh = tp->snd_ssthresh;
 	in.packets_in_flight = tcp_packets_in_flight(tp);
-	in.prior_cwnd = tp->prior_cwnd;
 	in.ca_state = inet_csk(sk)->icsk_ca_state;
 	in.is_app_limited = rs->is_app_limited ? 1 : 0;
 	in.is_cwnd_limited = tcp_is_cwnd_limited(sk) ? 1 : 0;
@@ -167,7 +165,7 @@ static void cubo_handle_cong_control(struct sock *sk, const struct rate_sample *
 
 	if (out.cwnd != in.cwnd)
 		cubo_snd_cwnd_set(tp, out.cwnd);
-	tp->snd_cwnd_cnt = out.cwnd_cnt;
+	tp->snd_cwnd_cnt = 0;
 	cubo_apply_pacing(sk, out.pacing_rate);
 }
 

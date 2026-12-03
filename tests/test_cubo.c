@@ -76,7 +76,6 @@ struct sim_flow {
 	cubo_u64 now_us;
 	cubo_u64 pacing_rate;
 	cubo_u32 cwnd;
-	cubo_u32 cwnd_cnt;
 	cubo_u32 ssthresh;
 	cubo_u32 delivered;
 	cubo_u32 srtt_us;
@@ -88,7 +87,6 @@ static void sim_flow_init(struct sim_flow *f, const struct sim_link *link)
 	cubo_params_init_defaults(&f->params);
 	f->now_us = 1000000ULL; /* 1s monotonic start */
 	f->cwnd = 10U;
-	f->cwnd_cnt = 0U;
 	f->ssthresh = CUBO_INFINITE_SSTHRESH;
 	f->delivered = 0U;
 	f->srtt_us = link->prop_rtt_us;
@@ -214,11 +212,9 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 			in.srtt_us = f->srtt_us;
 			in.mss = link->mss;
 			in.cwnd = f->cwnd;
-			in.cwnd_cnt = f->cwnd_cnt;
 			in.cwnd_clamp = 1000000U;
 			in.ssthresh = f->ssthresh;
 			in.packets_in_flight = inflight;
-			in.prior_cwnd = f->cwnd;
 			in.ca_state = f->ca_state;
 			in.is_app_limited = 0;
 			in.is_cwnd_limited = (send_pkts >= f->cwnd ||
@@ -226,7 +222,6 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 
 			cubo_core_on_ack(&f->ca, &f->params, &in, &out);
 			f->cwnd = out.cwnd;
-			f->cwnd_cnt = out.cwnd_cnt;
 			f->pacing_rate = out.pacing_rate;
 		}
 	}
@@ -315,6 +310,80 @@ static void test_continuous_probe_saturates_bandwidth_expansion(void)
 	ASSERT_TRUE(post_expand_avg >= (double)link.bw_bps * 0.95);
 	printf("[PASS] test_continuous_probe_saturates_bandwidth_expansion (90%% of 300M in %u RTTs, avg=%.2f Mbps)\n",
 	       expand_reach_rtts, post_expand_avg * 8.0 / 1e6);
+}
+
+static void test_probe_feedback_and_cwr(void)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in = {
+		.now_us = 1010000ULL,
+		.delivered = 100U,
+		.acked_sacked = 100U,
+		.rs_delivered = 100U,
+		.rs_interval_us = 10000,
+		.rs_rtt_us = 10000,
+		.srtt_us = 10000U,
+		.mss = 1280U,
+		.cwnd = 200U,
+		.cwnd_clamp = 1000000U,
+		.ssthresh = CUBO_INFINITE_SSTHRESH,
+	};
+	struct cubo_ack_out out;
+	cubo_u32 candidate;
+	cubo_u32 validated;
+
+	cubo_params_init_defaults(&params);
+	cubo_core_init(&c, 1000000ULL, in.srtt_us, in.cwnd, in.mss, 0ULL,
+		       &params, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = 200000U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+	ASSERT_TRUE(c.safe_rate == 200000U);
+	candidate = c.target_rate;
+	ASSERT_TRUE(candidate > c.safe_rate);
+
+	/* A high delivery sample from before the probe cannot validate it. */
+	in.now_us += 1000ULL;
+	in.delivered++;
+	in.prior_delivered = 99U;
+	in.rs_delivered = 103U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+	ASSERT_TRUE(c.target_rate == candidate);
+
+	in.now_us += 10000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += in.rs_delivered;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+	validated = c.target_rate;
+	ASSERT_TRUE(validated == 206000U);
+
+	in.now_us += 1000ULL;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+
+	in.ca_state = CUBO_CA_CWR;
+	cubo_core_on_state_change(&c, in.ca_state, in.cwnd);
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+
+	in.ca_state = CUBO_CA_OPEN;
+	cubo_core_on_state_change(&c, in.ca_state, in.cwnd);
+	in.now_us += 1000ULL;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+	in.now_us += 30000ULL;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+
+	printf("[PASS] test_probe_feedback_and_cwr\n");
 }
 
 static void test_differentiated_loss_and_10gbps_rebound(void)
@@ -779,7 +848,6 @@ static void test_rto_tail_loss_self_healing(void)
 
 			cubo_core_on_ack(&f.ca, &f.params, &in, &out);
 			f.cwnd = out.cwnd;
-			f.cwnd_cnt = out.cwnd_cnt;
 			f.pacing_rate = out.pacing_rate;
 
 			ASSERT_TRUE(f.cwnd >= CUBO_MIN_CWND);
@@ -881,7 +949,7 @@ static void test_competes_with_cubic_flow(void)
 	struct cubo_state ca;
 	struct cubo_params params;
 	cubo_u64 pace = 0ULL;
-	cubo_u32 cubo_cwnd = 10U, cubo_cnt = 0U, cubo_ssthresh = CUBO_INFINITE_SSTHRESH;
+	cubo_u32 cubo_cwnd = 10U, cubo_ssthresh = CUBO_INFINITE_SSTHRESH;
 	cubo_u32 cubo_deliv = 0U, cubo_srtt = prop_rtt_us;
 	cubo_u8  cubo_state = CUBO_CA_OPEN;
 
@@ -999,18 +1067,15 @@ static void test_competes_with_cubic_flow(void)
 			in.srtt_us = cubo_srtt;
 			in.mss = mss;
 			in.cwnd = cubo_cwnd;
-			in.cwnd_cnt = cubo_cnt;
 			in.cwnd_clamp = 1000000U;
 			in.ssthresh = cubo_ssthresh;
 			in.packets_in_flight = cap_deliv / 2U;
-			in.prior_cwnd = cubo_cwnd;
 			in.ca_state = cubo_state;
 			in.is_app_limited = 0;
 			in.is_cwnd_limited = 1;
 
 			cubo_core_on_ack(&ca, &params, &in, &out);
 			cubo_cwnd = out.cwnd;
-			cubo_cnt = out.cwnd_cnt;
 			pace = out.pacing_rate;
 
 			a_thr = ((double)cap_deliv * mss * 8.0) / ((double)interval_us);
@@ -1038,6 +1103,7 @@ int main(void)
 	test_minmax_wraparound();
 	test_fast_startup_with_random_loss();
 	test_continuous_probe_saturates_bandwidth_expansion();
+	test_probe_feedback_and_cwr();
 	test_differentiated_loss_and_10gbps_rebound();
 	test_cloud_policer_zero_queue_saturation();
 	test_smart_hold_on_deep_buffer();

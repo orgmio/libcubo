@@ -29,15 +29,9 @@
 /* Default algorithm gains & ratios (in 1/256 fixed-point units) */
 #define CUBO_FAST_GAIN		739U	/* 2.89x fast pipe opening */
 #define CUBO_PROBE_GAIN		320U	/* 1.25x continuous active probing */
-#define CUBO_RECOVER_UP_GAIN	282U	/* ~1.102x quick rebound after clean round */
 #define CUBO_HOLD_GAIN		256U	/* 1.00x smart steady-pressure hold */
 #define CUBO_GENTLE_RELIEF_GAIN	244U	/* ~0.953x subtle relief on bloated queue */
 #define CUBO_REF_RTT_GAIN	192U	/* 0.75x lightweight min_rtt refresh */
-
-/* Loss backoff factors (in 1/1024 fixed-point units) */
-#define CUBO_SCALE_1024		1024U
-#define CUBO_FLAT_LOSS_BETA	973U	/* 973/1024 ~= 0.950 (-5% on non-queued loss) */
-#define CUBO_CONG_LOSS_BETA	901U	/* 901/1024 ~= 0.880 (-12% on queued loss) */
 
 /* Default algorithm thresholds */
 #define CUBO_BW_WIN_ROUNDS		8U
@@ -45,7 +39,6 @@
 #define CUBO_REF_RTT_INTERVAL_MS	10000U
 #define CUBO_REF_RTT_DURATION_MS	160U
 #define CUBO_DEFAULT_HOLD_DELAY_PCT	175U	/* 1.75x min_rtt smart steady hold */
-#define CUBO_HOLD_MIN_QUEUE_US		15000U	/* >= 15 ms standing queue guard */
 #define CUBO_LOW_QUEUE_FLOOR_US		1500U	/* 1.5 ms jitter guard on low-RTT LAN/DC */
 #define CUBO_MIN_CWND			4U	/* >= 4 pkts preserves 3-SACK fast recovery */
 #define CUBO_INFINITE_SSTHRESH		0x7fffffffU
@@ -77,6 +70,7 @@ enum cubo_flags {
 	CUBO_FLAG_HAS_FLAT_LOSS		= 1U << 8,
 	CUBO_FLAG_CONTESTING		= 1U << 9,	/* Competing flow detected: fill pipe! */
 	CUBO_FLAG_RTT_VERIFIED		= 1U << 10,	/* Completed at least one clean/REF_RTT check */
+	CUBO_FLAG_PROBE_ACTIVE		= 1U << 11,
 };
 
 struct cubo_minmax_sample {
@@ -99,6 +93,7 @@ struct cubo_state {
 	cubo_u32 round_bw_hi;		/* Peak delivery rate in current round (64 B/s) */
 	union {
 		cubo_u32 fast_base_bw;	/* FAST_START growth baseline (64 B/s) */
+		cubo_u32 probe_delivered;	/* Delivery watermark at probe start */
 		cubo_u32 pre_dip_rate;	/* Rate before -5% flat-loss dip (64 B/s) */
 	};
 
@@ -114,7 +109,11 @@ struct cubo_state {
 	cubo_u32 round_cnt;		/* Packet-timed RTT round counter */
 	cubo_u32 extra_acked_pkts;	/* Recent ACK aggregation allowance (pkts) */
 	cubo_u32 saved_cwnd;		/* Saved cwnd across recovery / REF_RTT */
-	cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
+	union {
+		cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
+		cubo_u32 probe_done_ms;		/* Probe deadline or next eligible start */
+	};
+	cubo_u32 safe_rate;		/* Pacing rate before an active probe (64 B/s) */
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
 	cubo_u16 round_losses;		/* Packets lost in current round */
@@ -155,11 +154,9 @@ struct cubo_ack_in {
 	cubo_u32 srtt_us;		/* Smoothed RTT in microseconds (tp->srtt_us >> 3) */
 	cubo_u32 mss;			/* Current MSS in bytes */
 	cubo_u32 cwnd;			/* Current snd_cwnd (segments) */
-	cubo_u32 cwnd_cnt;		/* Current snd_cwnd_cnt */
 	cubo_u32 cwnd_clamp;		/* Max allowed cwnd */
 	cubo_u32 ssthresh;		/* Current snd_ssthresh */
 	cubo_u32 packets_in_flight;	/* tcp_packets_in_flight(tp) */
-	cubo_u32 prior_cwnd;		/* tp->prior_cwnd */
 
 	cubo_u8  ca_state;		/* enum cubo_ca_state */
 	cubo_u8  is_app_limited;	/* rs->is_app_limited */
@@ -170,7 +167,6 @@ struct cubo_ack_in {
 struct cubo_ack_out {
 	cubo_u64 pacing_rate;		/* New sk_pacing_rate (B/s) */
 	cubo_u32 cwnd;			/* New snd_cwnd (segments) */
-	cubo_u32 cwnd_cnt;		/* New snd_cwnd_cnt */
 };
 
 static inline void cubo_params_init_defaults(struct cubo_params *p)

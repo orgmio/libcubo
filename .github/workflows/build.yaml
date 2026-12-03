@@ -32,6 +32,6 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进。
-            - 修改了一些默认值。
+            - 优化了一些速率探测逻辑。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
