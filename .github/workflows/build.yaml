@@ -32,6 +32,6 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进。
-            - 重新设计了流控协议，从抄袭cubic和BBR变成了自己的算法。
+            - 修改了一些默认值。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
