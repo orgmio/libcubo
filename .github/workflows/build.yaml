@@ -32,6 +32,8 @@ jobs:
           body: |
             # 📝 更新日志
             - 修复和改进。
-            - 优化了一些速率探测逻辑。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+# 因为cubo比较吃对应内核，所以建议直接在目标服务器上编译。
+# 这里仅作归档。

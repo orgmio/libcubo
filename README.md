@@ -80,10 +80,10 @@ make test
 先为当前运行的内核编译新版模块，再切换到 CUBIC，卸载旧模块并加载新版。只有卸载和加载都成功后，才将默认拥塞控制切回 Cubo。
 
 ```bash
-make module &&
-sudo sysctl -w net.ipv4.tcp_congestion_control=cubic &&
-sudo rmmod tcp_cubo &&
-sudo insmod ./tcp_cubo.ko &&
+make module
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
+sudo rmmod tcp_cubo
+sudo insmod ./tcp_cubo.ko
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
@@ -103,6 +103,14 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 make test
 ```
 
+> 运行源码检查
+
+```bash
+make check
+```
+
+不要过度迷信这里的检查，这里只是检查逻辑通不通，真实情况还需自行放进服务器里面跑。
+
 ## 模块可调参数
 
 模块加载后可通过 `/sys/module/tcp_cubo/parameters/` 实时调整以下参数：
@@ -119,6 +127,18 @@ make test
 
 通常，cubo预设的字段已是我们测试得出的最优结果。如果我们的测试跟您的环境有出入，您可以参照上述表格修改参数以达到最佳效果。
 
+## N 关于名称
+
+cubo来自于cubic，我希望cubo可以提供类似cubic的带宽利用率。
+
+但是cubic偏保守，而更激进的BBR会出现带宽利用率没有cubic那么高的问题。
+
+遂取更圆滑的cubic之意，称为`cubo`；还有一个巧合，他在西班牙语和葡萄牙语中有正方体的意思。
+
+只不过这东西跟OpenAI那个`tibo`没有半点关系，纯属碰瓷。
+
 ## ⚖️ 授权和许可
 
 该项目使用 `GPL-v2-only` 许可证授权，详见[LICENSE](LICENSE)。
+
+这是因为Linux内核只识别GPL-v2许可证，我本来想用AGPL-v3-or-later的。

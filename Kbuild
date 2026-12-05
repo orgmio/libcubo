@@ -4,9 +4,13 @@ obj-m := tcp_cubo.o
 tcp_cubo-y := src/tcp_cubo.o src/cubo_core.o
 
 ccflags-y := -I$(src)/include -Wall -Wextra
-ifdef CUBO_VERSION
-ccflags-y += -DCUBO_VERSION=\"$(CUBO_VERSION)\"
+ifndef CUBO_VERSION
+CUBO_VERSION := $(shell sed -n 's/^VERSION[[:space:]]*=[[:space:]]*//p' "$(src)/Makefile")
 endif
+ifeq ($(strip $(CUBO_VERSION)),)
+$(error Missing CUBO version in $(src)/Makefile)
+endif
+ccflags-y += -DCUBO_VERSION=\"$(CUBO_VERSION)\"
 
 # Probe target kernel tcp_congestion_ops ABI directly from net/tcp.h so distro
 # backports and 7.0 vs 7.1+ transitions build without version-number guesswork.

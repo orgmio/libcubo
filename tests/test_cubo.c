@@ -312,6 +312,45 @@ static void test_continuous_probe_saturates_bandwidth_expansion(void)
 	       expand_reach_rtts, post_expand_avg * 8.0 / 1e6);
 }
 
+/* Feed back the paced bytes actually deliverable at a fixed elevated RTT. */
+static void test_stable_hold_capacity(unsigned capacity_mbps)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in = {
+		.now_us = 1000000ULL, .srtt_us = 20000U, .rs_rtt_us = 20000,
+		.rs_interval_us = 20000, .mss = 1250U, .cwnd = 1000U,
+		.cwnd_clamp = 100000U, .ssthresh = CUBO_INFINITE_SSTHRESH,
+	};
+	struct cubo_ack_out out;
+	cubo_u64 delivery = 450000000ULL / 8U;
+	cubo_u64 total = 0U;
+	unsigned round;
+
+	cubo_params_init_defaults(&params);
+	cubo_core_init(&c, in.now_us, 10000U, in.cwnd, in.mss, 0ULL, &params, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = delivery >> CUBO_BW_SHIFT;
+	for (round = 0U; round < 64U; round++) {
+		in.now_us += in.srtt_us;
+		in.prior_delivered = in.delivered;
+		in.rs_delivered = delivery / 62500U;
+		in.acked_sacked = in.rs_delivered;
+		in.delivered += in.acked_sacked;
+		in.packets_in_flight = in.acked_sacked;
+		cubo_core_on_ack(&c, &params, &in, &out);
+		in.cwnd = out.cwnd;
+		delivery = cubo_min(out.pacing_rate, (cubo_u64)capacity_mbps * 125000U);
+		if (round >= 48U)
+			total += delivery;
+	}
+	ASSERT_TRUE(total / 16U >= (cubo_u64)capacity_mbps * 124000U);
+	ASSERT_TRUE(c.target_rate <= (cubo_u64)capacity_mbps * 125000U * 104U /
+				    (100U << CUBO_BW_SHIFT));
+	printf("[PASS] stable elevated RTT, %u Mbps capacity: %.2f Mbps delivered\n",
+	       capacity_mbps, total / 16.0 / 125000.0);
+}
+
 static void test_probe_feedback_and_cwr(void)
 {
 	struct cubo_params params;
@@ -1103,6 +1142,8 @@ int main(void)
 	test_minmax_wraparound();
 	test_fast_startup_with_random_loss();
 	test_continuous_probe_saturates_bandwidth_expansion();
+	test_stable_hold_capacity(450U);
+	test_stable_hold_capacity(500U);
 	test_probe_feedback_and_cwr();
 	test_differentiated_loss_and_10gbps_rebound();
 	test_cloud_policer_zero_queue_saturation();

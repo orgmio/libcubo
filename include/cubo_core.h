@@ -71,6 +71,7 @@ enum cubo_flags {
 	CUBO_FLAG_CONTESTING		= 1U << 9,	/* Competing flow detected: fill pipe! */
 	CUBO_FLAG_RTT_VERIFIED		= 1U << 10,	/* Completed at least one clean/REF_RTT check */
 	CUBO_FLAG_PROBE_ACTIVE		= 1U << 11,
+	CUBO_FLAG_HOLD_PROBE		= 1U << 15, /* Bits 12-14 encode the probe step */
 };
 
 struct cubo_minmax_sample {

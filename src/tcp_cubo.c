@@ -313,9 +313,6 @@ static void __exit cubo_unregister(void)
 module_init(cubo_register);
 module_exit(cubo_unregister);
 
-#ifndef CUBO_VERSION
-#define CUBO_VERSION "0.1.0"
-#endif
 
 MODULE_AUTHOR("libcubo contributors");
 MODULE_LICENSE("GPL v2");

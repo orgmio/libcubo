@@ -304,7 +304,7 @@ static void cubo_cancel_probe(struct cubo_state *c)
 {
 	if (c->flags & CUBO_FLAG_PROBE_ACTIVE) {
 		c->target_rate = c->safe_rate;
-		c->flags &= ~(cubo_u16)CUBO_FLAG_PROBE_ACTIVE;
+		c->flags &= ~(cubo_u16)(CUBO_FLAG_PROBE_ACTIVE | CUBO_FLAG_HOLD_PROBE);
 		c->probe_done_ms = 0U;
 	}
 }
@@ -754,7 +754,7 @@ static void cubo_run_ref_rtt(struct cubo_state *c,
 static void cubo_run_bandwidth_probe(struct cubo_state *c,
 				     const struct cubo_params *params,
 				     const struct cubo_ack_in *in,
-				     bool delay_flat)
+				     bool feedback_ok, bool hold_probe)
 {
 	static const cubo_u8 steps[] = { 6U, 12U, 24U, 48U, 56U, 64U };
 	cubo_u32 step = (c->flags & CUBO_PROBE_STEP_MASK) >> CUBO_PROBE_STEP_SHIFT;
@@ -764,7 +764,7 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 
 	if (c->flags & CUBO_FLAG_PROBE_ACTIVE) {
 		if ((cubo_s32)(now_ms - c->probe_done_ms) <= 0 &&
-		    delay_flat && !in->is_app_limited && in->rs_rtt_us > 0 &&
+		    feedback_ok && !in->is_app_limited && in->rs_rtt_us > 0 &&
 		    in->rs_delivered > 0 && in->rs_interval_us > 0 &&
 		    (cubo_s32)(in->prior_delivered - c->probe_delivered) >= 0) {
 			cubo_u64 bytes = (cubo_u64)in->rs_delivered * cubo_safe_mss(in->mss);
@@ -775,23 +775,26 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 			if (validated > (cubo_u64)c->safe_rate + (c->safe_rate >> 8)) {
 				cubo_cancel_probe(c);
 				c->target_rate = validated;
-				cubo_set_probe_step(c, cubo_min(step + 1U,
+				if (hold_probe)
+					c->probe_done_ms = now_ms + 2U * rtt_ms;
+				else
+					cubo_set_probe_step(c, cubo_min(step + 1U,
 							(cubo_u32)sizeof(steps) - 1U));
 				return;
 			}
 		}
 
-		if (expired || !delay_flat || in->is_app_limited) {
+		if (expired || !feedback_ok || in->is_app_limited) {
 			cubo_cancel_probe(c);
 			cubo_set_probe_step(c, step > 0U ? step - 1U : 0U);
-			c->probe_done_ms = now_ms + rtt_ms;
+			c->probe_done_ms = now_ms + (hold_probe ? 8U : 1U) * rtt_ms;
 		}
 		return;
 	}
 
-	if (delay_flat && !in->is_app_limited && in->rs_rtt_us > 0 &&
+	if (feedback_ok && !in->is_app_limited && in->rs_rtt_us > 0 &&
 	    (c->probe_done_ms == 0U || expired)) {
-		cubo_u32 gain = cubo_min((cubo_u32)steps[step],
+		cubo_u32 gain = cubo_min(hold_probe ? 8U : (cubo_u32)steps[step],
 				       cubo_max(params->probe_gain, CUBO_GAIN_UNIT + 1U) -
 				       CUBO_GAIN_UNIT);
 		cubo_u64 candidate = c->target_rate +
@@ -812,6 +815,8 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 		c->probe_delivered = in->delivered;
 		c->probe_done_ms = now_ms + 2U * rtt_ms;
 		c->flags |= CUBO_FLAG_PROBE_ACTIVE;
+		if (hold_probe)
+			c->flags |= CUBO_FLAG_HOLD_PROBE;
 	}
 }
 
@@ -825,6 +830,7 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	bool active_flow;
 	bool delay_flat;
 	bool delay_elevated;
+	bool stable_hold;
 
 	if (c->target_rate == 0U && cur_bw > 0U)
 		c->target_rate = cur_bw;
@@ -861,8 +867,19 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	delay_flat = !cubo_is_ack_queued(c, in);
 	delay_elevated = cubo_is_delay_elevated(c, params, in->srtt_us);
 
+	/* Permit a small measurement while elevated delay has stopped rising. */
+	stable_hold = in->ca_state == CUBO_CA_OPEN && c->clean_rounds >= 3U &&
+		      c->round_losses == 0U && in->rs_losses == 0 &&
+		      !(c->flags & CUBO_FLAG_RECOVERING_DIP) &&
+		      in->srtt_us <= c->prev_srtt_us && in->rs_rtt_us > 0 &&
+		      (cubo_u32)in->rs_rtt_us <= in->srtt_us;
+
 	if (c->flags & CUBO_FLAG_PROBE_ACTIVE) {
-		cubo_run_bandwidth_probe(c, params, in, delay_flat && in->rs_losses == 0);
+		bool hold_probe = c->flags & CUBO_FLAG_HOLD_PROBE;
+
+		cubo_run_bandwidth_probe(c, params, in,
+					 hold_probe ? stable_hold : delay_flat && in->rs_losses == 0,
+					 hold_probe);
 		return;
 	}
 
@@ -891,6 +908,8 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	if (delay_elevated && !(c->flags & CUBO_FLAG_CONTESTING)) {
 		if (cur_bw > 0U && c->target_rate > cur_bw)
 			c->target_rate = cur_bw;
+		if (stable_hold && (c->flags & CUBO_FLAG_ROUND_START))
+			cubo_run_bandwidth_probe(c, params, in, true, true);
 		return;
 	}
 
@@ -918,7 +937,7 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 
 	if (delay_flat && in->ca_state < CUBO_CA_CWR &&
 	    !(c->flags & (CUBO_FLAG_CONTESTING | CUBO_FLAG_HAS_FLAT_LOSS))) {
-		cubo_run_bandwidth_probe(c, params, in, delay_flat && in->rs_losses == 0);
+		cubo_run_bandwidth_probe(c, params, in, in->rs_losses == 0, false);
 		return;
 	}
 
@@ -1111,6 +1130,8 @@ static void cubo_update_pacing_rate(const struct cubo_state *c,
 			    (cubo_u64)c->round_bw_hi >= (((cubo_u64)max_bw * 236ULL) >> 8))) {
 			gain_q8 = CUBO_GENTLE_RELIEF_GAIN;
 		} else if (!(c->flags & CUBO_FLAG_CONTESTING) &&
+			   (c->probe_rounds < 3U || in->srtt_us > c->prev_srtt_us ||
+			    in->rs_rtt_us > (cubo_s32)in->srtt_us) &&
 			   in->packets_in_flight > bdp + (bdp >> 2) + 4U &&
 			   !cubo_is_delay_flat(c, in->srtt_us) &&
 			   in->ca_state < CUBO_CA_CWR &&
@@ -1311,7 +1332,6 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	if (c->phase == CUBO_PHASE_ACTIVE_PROBE) {
 		if (in->rs_rtt_us > 0)
 			c->last_rtt_us = (cubo_u32)in->rs_rtt_us;
-		c->prev_srtt_us = in->srtt_us;
 	}
 	c->ca_state_prev = in->ca_state;
 	if (in->ca_state < CUBO_CA_CWR)
@@ -1319,6 +1339,8 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 
 	out->cwnd = cwnd;
 	cubo_update_pacing_rate(c, params, in, cwnd, &out->pacing_rate);
+	if (c->phase == CUBO_PHASE_ACTIVE_PROBE)
+		c->prev_srtt_us = in->srtt_us;
 }
 
 cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *params,
