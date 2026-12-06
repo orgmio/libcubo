@@ -262,6 +262,54 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	       (double)interval_us;
 }
 
+static void test_overlapping_delivery_samples(void)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in = {
+		.delivered = 110U,
+		.prior_delivered = 100U,
+		.acked_sacked = 10U,
+		.rs_delivered = 100U,
+		.rs_interval_us = 10000,
+		.rs_rtt_us = 10000,
+		.srtt_us = 10000U,
+		.mss = 1280U,
+		.cwnd = 100U,
+	};
+	struct cubo_ack_out out;
+
+	cubo_params_init_defaults(&params);
+	cubo_core_init(&c, 1000000ULL, in.srtt_us, in.cwnd, in.mss, 0ULL,
+		       &params, NULL);
+	c.next_rtt_delivered = in.prior_delivered;
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+
+	in.now_us = 1010000ULL;
+	in.rs_losses = 2;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.round_delivered == 10U);
+
+	in.now_us += 1000ULL;
+	in.delivered += in.acked_sacked;
+	in.rs_losses = 0;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.round_delivered == 20U);
+	ASSERT_TRUE(c.round_losses == 2U);
+	ASSERT_TRUE(cubo_core_bw_bps(&c) == 12800000ULL);
+
+	/* An ACK can report new deliveries even when its rate sample is invalid. */
+	in.now_us += 1000ULL;
+	in.delivered += in.acked_sacked;
+	in.rs_delivered = 0U;
+	in.rs_interval_us = -1;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.round_delivered == 30U);
+	ASSERT_TRUE(cubo_core_bw_bps(&c) == 12800000ULL);
+
+	printf("[PASS] test_overlapping_delivery_samples\n");
+}
+
 static void test_fast_startup_with_random_loss(void)
 {
 	/* 100 Mbps, 40 ms RTT -> BDP ~= 342 pkts, 1.5 BDP buffer, 0.5% random loss */
@@ -560,6 +608,7 @@ static void test_persistent_flat_loss_cooldown(void)
 		.now_us = 1000000ULL,
 		.delivered = 700U,
 		.rs_delivered = 700U,
+		.acked_sacked = 700U,
 		.rs_losses = 300,
 		.rs_interval_us = 20000,
 		.rs_rtt_us = 20000,
@@ -594,7 +643,8 @@ static void test_persistent_flat_loss_cooldown(void)
 		if (round == 0U)
 			ASSERT_TRUE(c.target_rate == 792000U);
 	}
-	ASSERT_TRUE(c.target_rate == 800000U);
+	ASSERT_TRUE(c.target_rate >= 800000U);
+	rate = c.target_rate;
 	ASSERT_TRUE(!(c.flags & CUBO_FLAG_RECOVERING_DIP));
 	deadline = (cubo_u32)(in.now_us / 1000ULL) + 1000U;
 	ASSERT_TRUE(c.flat_loss_until_ms == deadline);
@@ -602,7 +652,7 @@ static void test_persistent_flat_loss_cooldown(void)
 	cubo_core_on_state_change(&c, CUBO_CA_OPEN, in.cwnd);
 	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us,
 				      CUBO_CA_OPEN) == in.cwnd);
-	ASSERT_TRUE(c.target_rate == 800000U);
+	ASSERT_TRUE(c.target_rate == rate);
 	ASSERT_TRUE(c.flat_loss_until_ms == deadline);
 
 	in.now_us = (cubo_u64)deadline * 1000ULL;
@@ -1334,9 +1384,59 @@ static void test_bbr_v1_probe_bw_policer(void)
 	printf("[PASS] plateau re-probe reached 90%% of 200 Mbps in %u RTTs\n", round);
 }
 
+static void test_low_rtt_policer(void)
+{
+	struct sim_link link = {
+		.bw_bps = 125000000ULL,
+		.prop_rtt_us = 870U,
+		.mss = 1250U,
+	};
+	const cubo_u32 rounds = 80U;
+	struct sim_flow flow;
+	cubo_u32 lost = 0U;
+	cubo_u32 round;
+	double total = 0.0;
+	cubo_u32 rate = (cubo_u32)(link.bw_bps >> CUBO_BW_SHIFT);
+
+	sim_flow_init(&flow, &link);
+	/* Start on a lossy probe that has already overshot the bottleneck. */
+	flow.ca.phase = CUBO_PHASE_ACTIVE_PROBE;
+	flow.ca.target_rate = rate * 125U / 100U;
+	flow.ca.flags |= CUBO_FLAG_HAS_FLAT_LOSS | CUBO_FLAG_EPISODE_CUT;
+	flow.ca.probe_rounds = 3U;
+	flow.ca_state = CUBO_CA_RECOVERY;
+	flow.cwnd = 200U;
+	flow.ssthresh = flow.cwnd;
+	flow.pacing_rate = (cubo_u64)flow.ca.target_rate << CUBO_BW_SHIFT;
+	cubo_minmax_reset(&flow.ca.max_bw, 0U, rate);
+
+	for (round = 1U; round <= rounds; round++) {
+		cubo_u32 dropped;
+		double delivery = sim_step_round(&flow, &link, round, &dropped, NULL);
+
+		lost += dropped;
+		total += delivery;
+	}
+	ASSERT_TRUE(total / rounds >= (double)link.bw_bps * 0.99);
+	ASSERT_TRUE(lost <= 100U);
+	printf("[PASS] low RTT policer: %.2f Mbps, %u drops\n", total * 8.0 / (1e6 * rounds), lost);
+
+	/* At this BDP, +1% can round down to the old packet count. */
+	link.bw_bps *= 2U;
+	for (round = 1U; round <= 1300U; round++) {
+		double delivery = sim_step_round(&flow, &link, round, NULL, NULL);
+
+		if (delivery >= (double)link.bw_bps * 0.90)
+			break;
+	}
+	ASSERT_TRUE(round <= 1300U);
+	printf("[PASS] low RTT policer re-probe reached 90%% in %u RTTs\n", round);
+}
+
 int main(void)
 {
 	test_minmax_wraparound();
+	test_overlapping_delivery_samples();
 	test_fast_startup_with_random_loss();
 	test_continuous_probe_saturates_bandwidth_expansion();
 	test_stable_hold_capacity(450U);
@@ -1354,6 +1454,7 @@ int main(void)
 	test_startup_handshake_and_pacing_ramp();
 	test_competes_with_cubic_flow();
 	test_bbr_v1_probe_bw_policer();
+	test_low_rtt_policer();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }

@@ -318,6 +318,8 @@ enum cubo_flat_loss_state {
 
 #define CUBO_FLAT_LOSS_COOLDOWN_MS 1000U
 #define CUBO_PLATEAU_HOLD_MS 1000U
+#define CUBO_SHORT_RTT_US 2000U
+#define CUBO_SHORT_RTT_LOSS_CAP_PCT 106U
 
 static void cubo_clear_flat_loss_trial(struct cubo_state *c)
 {
@@ -421,6 +423,11 @@ static void cubo_recheck_plateau(struct cubo_state *c,
 	}
 }
 
+static bool cubo_is_short_rtt(const struct cubo_state *c)
+{
+	return c->min_rtt_us > 0U && c->min_rtt_us <= CUBO_SHORT_RTT_US;
+}
+
 static void cubo_check_delivery_plateau(struct cubo_state *c,
 				       const struct cubo_params *params,
 				       const struct cubo_ack_in *in)
@@ -462,7 +469,10 @@ static void cubo_check_delivery_plateau(struct cubo_state *c,
 	if (c->plateau_rounds < rounds)
 		c->plateau_rounds++;
 	if (c->plateau_rounds < rounds ||
-	    pacing * 100U < (cubo_u64)c->plateau_pacing_rate * 103U)
+	    (pacing * 100U < (cubo_u64)c->plateau_pacing_rate * 103U &&
+	     !(cubo_is_short_rtt(c) &&
+	       pacing >= cubo_div_u64_u32((cubo_u64)rate *
+					  CUBO_SHORT_RTT_LOSS_CAP_PCT, 100U))))
 		return;
 
 	rate = cubo_max(rate, c->plateau_rate);
@@ -606,8 +616,10 @@ static bool cubo_update_measurements(struct cubo_state *c,
 		}
 	}
 
-	if (in->rs_delivered > 0) {
-		cubo_u32 d = (cubo_u32)c->round_delivered + in->rs_delivered;
+	/* Delivery-rate samples may include packets counted by earlier ACKs. */
+	if (in->acked_sacked > 0U) {
+		cubo_u32 d = (cubo_u32)c->round_delivered +
+			cubo_min(in->acked_sacked, (cubo_u32)U16_MAX);
 		c->round_delivered = (cubo_u16)cubo_min(d, (cubo_u32)U16_MAX);
 	}
 	if (in->rs_losses > 0) {
@@ -775,8 +787,8 @@ static void cubo_check_fast_start_done(struct cubo_state *c,
 		((cubo_u32)c->round_losses * 100U >=
 		 (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 5U) &&
 		!cubo_is_delay_flat(c, in->srtt_us)) ||
-		/* Guard late joiners whose min_rtt was sampled on a full queue */
-		(c->round_losses >= 8U &&
+		/* An RTT sample can show queue growth ahead of smoothed RTT. */
+		(cubo_is_ack_queued(c, in) && c->round_losses >= 8U &&
 		 ((cubo_u32)c->round_losses * 100U >=
 		  (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 15U));
 
@@ -965,6 +977,13 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	cubo_u32 cur_bw = cubo_minmax_get(&c->max_bw);
 	cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
 	cubo_u32 acked = in->acked_sacked;
+	cubo_u32 gain_delta;
+	cubo_u32 flight_ref;
+	cubo_u32 inc;
+	cubo_u64 num;
+	cubo_u64 next_rate;
+	cubo_u64 cap;
+	bool short_rtt_loss;
 	bool active_flow;
 	bool delay_flat;
 	bool delay_elevated;
@@ -1061,92 +1080,81 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 		return;
 	}
 
-	/* Continuous upward probing while sending */
-	if (in->ca_state < CUBO_CA_CWR || (delay_flat && in->ca_state != CUBO_CA_LOSS)) {
-		cubo_u32 gain_delta = params->probe_gain > CUBO_GAIN_UNIT ?
-			(params->probe_gain - CUBO_GAIN_UNIT) : 16U;
-		cubo_u32 flight_ref = cubo_max(cubo_max(in->cwnd, bdp), 4U);
-		cubo_u64 num;
-		cubo_u32 inc;
+	if (in->ca_state >= CUBO_CA_CWR &&
+	    (!delay_flat || in->ca_state == CUBO_CA_LOSS))
+		return;
 
-		if ((c->flags & CUBO_FLAG_CONTESTING) && !delay_flat) {
-			/*
-			 * Contested standing queue:
-			 * Use aggressive additive probing (+8 MSS per RTT) paired
-			 * with gentle -12% backoff. By Chiu-Jain AIMD theory:
-			 * - Against CUBIC (+1 MSS/RTT, -30% cut), cubo dominates
-			 *   ~75-85% of the bottleneck ("邻居：我顶你个肺");
-			 * - Against another cubo flow, sibling cubo connections
-			 *   converge cleanly to 50:50 fairness without starving!
-			 */
-			cubo_u32 base_rtt = c->min_rtt_us > 0U ?
-				c->min_rtt_us : cubo_max(in->srtt_us, 1000U);
-			cubo_u64 eight_pkts_bw = cubo_div_u64_u32(
-				(cubo_u64)cubo_safe_mss(in->mss) * CUBO_BW_USEC_NUM *
-				8ULL * (cubo_u64)acked,
-				base_rtt);
+	gain_delta = params->probe_gain > CUBO_GAIN_UNIT ?
+		(params->probe_gain - CUBO_GAIN_UNIT) : 16U;
+	flight_ref = cubo_max(cubo_max(in->cwnd, bdp), 4U);
+	short_rtt_loss = delay_flat && cubo_is_short_rtt(c) &&
+		c->plateau_rounds >= 2U &&
+		(c->flags & CUBO_FLAG_HAS_FLAT_LOSS) &&
+		!(c->flags & CUBO_FLAG_CONTESTING);
 
-			inc = (cubo_u32)cubo_div_u64_u32(eight_pkts_bw, flight_ref);
-			/* On >1Gbps links where 8 pkts is tiny, keep a +3% floor */
-			num = ((cubo_u64)c->target_rate * 8ULL *
-			       (cubo_u64)acked) >> CUBO_GAIN_SHIFT;
-			inc = cubo_max(inc, (cubo_u32)cubo_div_u64_u32(num, flight_ref));
-		} else {
-			if (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN ||
-			    (delay_flat && (c->flags & CUBO_FLAG_HAS_FLAT_LOSS))) {
-				/* Policer-friendly micro-probe (~+2.3% per RTT) */
-				gain_delta = 6U;
-			}
-
-			num = ((cubo_u64)c->target_rate * (cubo_u64)gain_delta *
-			       (cubo_u64)acked) >> CUBO_GAIN_SHIFT;
-			inc = (cubo_u32)cubo_div_u64_u32(num, flight_ref);
-		}
-		if (inc == 0U)
-			inc = 1U;
-
+	if ((c->flags & CUBO_FLAG_CONTESTING) && !delay_flat) {
 		/*
-		 * Physics-grounded rate guardrail:
-		 * - When contesting a shared pipe with neighbors, allow pushing
-		 *   at least +16 MSS/RTT above cur_bw (up to ~1.22x) so small or
-		 *   dominant cubo flows both claim queue space reliably;
-		 * - When uncontested and pipe shows queuing (!delay_flat), cap
-		 *   at probe_gain * max_bw (1.25x);
-		 * - With flat delay and loss, allow ~1.28x.
+		 * Contested standing queue:
+		 * Use aggressive additive probing (+8 MSS per RTT) paired
+		 * with gentle -12% backoff. By Chiu-Jain AIMD theory:
+		 * - Against CUBIC (+1 MSS/RTT, -30% cut), cubo dominates
+		 *   ~75-85% of the bottleneck ("邻居：我顶你个肺");
+		 * - Against another cubo flow, sibling cubo connections
+		 *   converge cleanly to 50:50 fairness without starving!
 		 */
-		if (cur_bw > 0U) {
-			cubo_u64 cap;
+		cubo_u32 base_rtt = c->min_rtt_us > 0U ?
+			c->min_rtt_us : cubo_max(in->srtt_us, 1000U);
+		cubo_u64 eight_pkts_bw = cubo_div_u64_u32(
+			(cubo_u64)cubo_safe_mss(in->mss) * CUBO_BW_USEC_NUM *
+			8ULL * (cubo_u64)acked,
+			base_rtt);
 
-			if (c->flags & CUBO_FLAG_CONTESTING) {
-				cubo_u32 base_rtt = c->min_rtt_us > 0U ?
-					c->min_rtt_us : 10000U;
-				cubo_u64 add_room = cubo_div_u64_u32(
-					(cubo_u64)cubo_safe_mss(in->mss) *
-					CUBO_BW_USEC_NUM * 16ULL,
-					base_rtt);
-				cap = cubo_max(((cubo_u64)cur_bw * 312ULL) >> CUBO_GAIN_SHIFT,
-					       (cubo_u64)cur_bw + add_room);
-			} else if (!delay_flat) {
-				cap = ((cubo_u64)cur_bw * (cubo_u64)params->probe_gain) >>
-				      CUBO_GAIN_SHIFT;
-			} else {
-				/* Clean, flat-delay flows already use bounded probes. */
-				cap = ((cubo_u64)cur_bw * 328ULL) >> CUBO_GAIN_SHIFT;
-			}
-
-			if ((cubo_u64)c->target_rate + inc > cap) {
-				if (!delay_flat && (cubo_u64)c->target_rate > cap)
-					c->target_rate = (cubo_u32)cap;
-				else
-					c->target_rate = (cubo_u32)cubo_max(
-						(cubo_u64)c->target_rate, cap);
-			} else {
-				c->target_rate += inc;
-			}
-		} else {
-			c->target_rate += inc;
+		inc = (cubo_u32)cubo_div_u64_u32(eight_pkts_bw, flight_ref);
+		/* On >1Gbps links where 8 pkts is tiny, keep a +3% floor */
+		num = ((cubo_u64)c->target_rate * 8ULL *
+		       (cubo_u64)acked) >> CUBO_GAIN_SHIFT;
+		inc = cubo_max(inc, (cubo_u32)cubo_div_u64_u32(num, flight_ref));
+	} else {
+		if (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN ||
+		    (delay_flat && (c->flags & CUBO_FLAG_HAS_FLAT_LOSS))) {
+			/* Policer-friendly micro-probe (~+2.3% per RTT) */
+			gain_delta = 6U;
 		}
+
+		num = ((cubo_u64)c->target_rate * (cubo_u64)gain_delta *
+		       (cubo_u64)acked) >> CUBO_GAIN_SHIFT;
+		inc = (cubo_u32)cubo_div_u64_u32(num, flight_ref);
 	}
+	if (inc == 0U)
+		inc = 1U;
+
+	next_rate = (cubo_u64)c->target_rate + inc;
+	if (cur_bw == 0U) {
+		c->target_rate = (cubo_u32)next_rate;
+		return;
+	}
+
+	if (c->flags & CUBO_FLAG_CONTESTING) {
+		cubo_u32 base_rtt = c->min_rtt_us > 0U ? c->min_rtt_us : 10000U;
+		cubo_u64 add_room = cubo_div_u64_u32(
+			(cubo_u64)cubo_safe_mss(in->mss) * CUBO_BW_USEC_NUM * 16ULL,
+			base_rtt);
+
+		cap = cubo_max(((cubo_u64)cur_bw * 312ULL) >> CUBO_GAIN_SHIFT,
+			       (cubo_u64)cur_bw + add_room);
+	} else if (!delay_flat) {
+		cap = ((cubo_u64)cur_bw * params->probe_gain) >> CUBO_GAIN_SHIFT;
+	} else if (short_rtt_loss) {
+		cap = cubo_div_u64_u32((cubo_u64)cur_bw *
+				       CUBO_SHORT_RTT_LOSS_CAP_PCT, 100U);
+	} else {
+		cap = ((cubo_u64)cur_bw * 328ULL) >> CUBO_GAIN_SHIFT;
+	}
+
+	/* For other flat-delay flows, the ceiling limits growth only. */
+	if (delay_flat && !short_rtt_loss)
+		cap = cubo_max(cap, (cubo_u64)c->target_rate);
+	c->target_rate = (cubo_u32)cubo_min(next_rate, cap);
 }
 
 static cubo_u32 cubo_compute_target_cwnd(const struct cubo_state *c,

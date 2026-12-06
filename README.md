@@ -17,7 +17,7 @@
    - 连接建立后直接以 `2.89x` 指数增益快速撑开管道；对不伴随排队升高的无线/线路随机丢包保持免疫，直到连续轮次实测交付带宽停止增长或出现真实队列拥塞后无缝转入持续探测。
 2. **持续主动探测 + 智能稳压（`ACTIVE_PROBE`）**
    - **按交付反馈加速**。链路活跃且排队延迟低时，从已验证速率加 2% 探测。若新增交付速率达到本次增量的一半，且探测期间没有观察到丢包或排队，就采用新交付速率，依次尝试加 4% 和 8%。探测失败时回到上一档已验证速率。
-   - **固定限速识别**。RTT 平稳且加速伴随丢包时，若连续 3 个探测轮次的交付速率相对首轮波动不超过 1%，且发送速率累计增加至少 3%，就按平台速率的 101% 发送。重探间隔从 1 秒开始，失败后逐次延长至最多 8 秒；巡航时若已观察到交付增长且没有丢包，就提前恢复主动探测。
+   - **固定限速识别**。RTT 平稳且加速伴随丢包时，若连续 3 个探测轮次的交付速率相对首轮波动不超过 1%，且发送速率累计增加至少 3%，就按平台速率的 101% 发送。重探间隔从 1 秒开始，失败后逐次延长至最多 8 秒；巡航时若已观察到交付增长且没有丢包，就提前恢复主动探测。基线 RTT 不超过 2 ms 时，两轮丢包探测若已经显示交付速率停滞，会先把发送上限压到近期实测交付带宽的 106%，减少确认平台前的超限流量。
    - **智能稳压防膨胀**：当 RTT 明显升高（默认 `> 1.75x min_rtt`）且自身交付吞吐不再增长时，自动稳住当前满载速率暂停加力，避免把深缓冲区塞出数百毫秒延迟。
 3. **区分因果的丢包响应**
    - **无延迟变化的突发丢包（随机丢包 / 云端 Policer 硬限速）**：先下调 `1–2%` 速率（默认 `2%`），再观察一个完整 RTT 轮次。若丢包率相对降幅不足 `25%`，恢复试降前的速率，随后 `1 秒` 内继续发送并暂停因平坦 RTT 下的丢包而降速。排队延迟和 ECN 仍会触发拥塞处理。
@@ -81,7 +81,7 @@ sysctl net.ipv4.tcp_congestion_control
 
 使用 DKMS 或直接安装的 systemd 系统，可以在 `/etc/modules-load.d/tcp_cubo.conf` 中写入一行 `tcp_cubo`，让系统开机加载模块。再将以下设置写入 `/etc/sysctl.d/90-tcp-cubo.conf`。
 
-```ini
+```txt
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = cubo
 ```
@@ -109,18 +109,18 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```bash
 sudo make install
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
-sudo rmmod tcp_cubo 
-sudo modprobe tcp_cubo 
+sudo rmmod tcp_cubo
+sudo modprobe tcp_cubo
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
 ### 更新临时加载的模块
 
 ```bash
-make module 
-sudo sysctl -w net.ipv4.tcp_congestion_control=cubic 
-sudo rmmod tcp_cubo 
-sudo insmod ./tcp_cubo.ko 
+make module
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
+sudo rmmod tcp_cubo
+sudo insmod ./tcp_cubo.ko
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
@@ -140,7 +140,7 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 | :---------------------- | :------ | :---------------------------------------------------------------------- |
 | `startup_gain`          | `739`   | `FAST_START` 快启动增益（1/256 定点数，`739 ≈ 2.89x`）                  |
 | `probe_gain`            | `320`   | `ACTIVE_PROBE` 持续主动探测增益（1/256 定点数，`320 = 1.25x`）          |
-| `plateau_rounds`        | `3`     | 确认固定限速平台所需的连续探测轮次，取值 `2–31`                        |
+| `plateau_rounds`        | `3`     | 确认固定限速平台所需的连续探测轮次，取值 `2–31`                         |
 | `flat_loss_pct`         | `2`     | 延迟平稳时的试降比例，取值 `1–2`（百分比）                              |
 | `cong_loss_pct`         | `14`    | 延迟明显升高伴随丢包（真实拥塞）时的温和退让比例（默认下降 `14%`）      |
 | `hold_delay_pct`        | `175`   | 智能稳压延迟阈值（占 `min_rtt` 百分比；延迟超阈值且吞吐不涨时暂停加力） |
