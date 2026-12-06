@@ -94,6 +94,37 @@ static cubo_u32 cubo_safe_mss(cubo_u32 mss)
 	return mss > 0 ? mss : 1460U;
 }
 
+static cubo_u32 cubo_max_sane_bw_64(const struct cubo_state *c,
+				    const struct cubo_ack_in *in)
+{
+	cubo_u32 rtt = (c->flags & CUBO_FLAG_HAS_RTT) && c->min_rtt_us > 0U ?
+		c->min_rtt_us : in->srtt_us;
+	cubo_u32 flight = cubo_max(cubo_max(in->cwnd, in->packets_in_flight),
+				   CUBO_MIN_CWND);
+	cubo_u64 bytes;
+	cubo_u64 base_bps;
+	cubo_u64 cap_bps;
+	cubo_u64 cap_64;
+
+	if (rtt == 0U)
+		return U32_MAX;
+
+	bytes = (cubo_u64)(flight + 4U) * (cubo_u64)cubo_safe_mss(in->mss);
+	if (bytes <= (~0ULL / (cubo_u64)USEC_PER_SEC))
+		base_bps = cubo_div_u64(bytes * (cubo_u64)USEC_PER_SEC, rtt);
+	else
+		base_bps = cubo_div_u64(bytes, rtt) * (cubo_u64)USEC_PER_SEC;
+
+	cap_bps = (base_bps > (~0ULL / 384ULL)) ?
+		((base_bps >> CUBO_GAIN_SHIFT) * 384ULL) :
+		((base_bps * 384ULL) >> CUBO_GAIN_SHIFT);
+	if (in->max_pacing_rate > 0ULL && cap_bps > in->max_pacing_rate)
+		cap_bps = in->max_pacing_rate;
+
+	cap_64 = (cap_bps >> CUBO_BW_SHIFT) + 1ULL;
+	return cap_64 > (cubo_u64)U32_MAX ? U32_MAX : (cubo_u32)cap_64;
+}
+
 static cubo_u64 cubo_bw_to_rate_bps(cubo_u32 bw_64bps, cubo_u32 gain_q8,
 				    cubo_u64 max_pacing_rate)
 {
@@ -180,12 +211,15 @@ cubo_u32 cubo_core_bdp_pkts(const struct cubo_state *c, cubo_u32 mss)
 
 /*
  * Check whether queuing delay is flat / negligible compared to min_rtt.
- * Includes a 1.5ms absolute jitter floor so sub-10ms datacenter/LAN paths
- * do not mistake OS scheduling or TSO/GRO coalescing for standing queue.
+ * Scales the sub-10ms jitter guard proportionally to min_rtt (with a 350us
+ * micro-burst floor) so 0.7-1.0ms datacenter/VPS paths detect 0.6ms+ standing
+ * queues promptly instead of mistaking queue overflow for zero-queue policer loss.
  */
 static cubo_u32 cubo_low_queue_thresh_us(const struct cubo_state *c)
 {
-	cubo_u32 margin = cubo_max(c->min_rtt_us >> 2, CUBO_LOW_QUEUE_FLOOR_US);
+	cubo_u32 floor_us = c->min_rtt_us < 2000U ?
+		cubo_max(c->min_rtt_us >> 1, 350U) : CUBO_LOW_QUEUE_FLOOR_US;
+	cubo_u32 margin = cubo_max(c->min_rtt_us >> 2, floor_us);
 
 	return c->min_rtt_us + margin;
 }
@@ -244,7 +278,10 @@ static bool cubo_is_delay_elevated(const struct cubo_state *c,
 
 	pct_thresh = cubo_div_u64_u32((cubo_u64)c->min_rtt_us *
 				      (cubo_u64)params->hold_delay_pct, 100U);
-	floor_thresh = c->min_rtt_us + cubo_max(2000U, c->min_rtt_us >> 1);
+	floor_thresh = c->min_rtt_us +
+		(c->min_rtt_us < 2000U ?
+		 cubo_max(600U, c->min_rtt_us >> 1) :
+		 cubo_max(2000U, c->min_rtt_us >> 1));
 
 	return (cubo_u64)srtt_us > cubo_max(pct_thresh, (cubo_u64)floor_thresh);
 }
@@ -435,16 +472,19 @@ static void cubo_start_short_loss_hold(struct cubo_state *c,
 				       const struct cubo_ack_in *in, cubo_u32 bw)
 {
 	cubo_u32 rtt_ms = cubo_max(c->min_rtt_us / 1000U, 1U);
+	cubo_u32 hold_ms = cubo_max((2U * rtt_ms) << c->short_loss_backoff,
+				    20U << c->short_loss_backoff);
+	cubo_u32 anchor = (c->round_bw_hi > 0U && c->round_bw_hi < bw) ?
+		cubo_max(c->round_bw_hi, (bw * 97U) / 100U) : bw;
 
 	cubo_cancel_probe(c);
-	c->target_rate = c->target_rate > 0U ? cubo_min(c->target_rate, bw) : bw;
+	c->target_rate = c->target_rate > 0U ? cubo_min(c->target_rate, anchor) : anchor;
 	c->flat_loss_state = CUBO_FLAT_LOSS_SHORT_HOLD;
 	c->plateau_rounds = 0U;
 	c->short_loss_clean = 0U;
 	c->clean_rounds = 0U;
 	c->flags &= ~(cubo_u16)CUBO_FLAG_RECOVERING_DIP;
-	c->flat_loss_until_ms = cubo_now_ms(in->now_us) +
-		((2U * rtt_ms) << c->short_loss_backoff);
+	c->flat_loss_until_ms = cubo_now_ms(in->now_us) + hold_ms;
 	if (c->short_loss_backoff < 3U)
 		c->short_loss_backoff++;
 	cubo_set_probe_step(c, 0U);
@@ -557,9 +597,11 @@ static void cubo_update_ack_aggregation(struct cubo_state *c,
 	cubo_u32 expected;
 
 	if (bw == 0 || in->acked_sacked <= 1U || in->rs_interval_us <= 0 ||
-	    in->is_app_limited) {
-		if (c->extra_acked_pkts > 0U && (c->flags & CUBO_FLAG_ROUND_START))
-			c->extra_acked_pkts = (c->extra_acked_pkts * 3U) >> 2;
+	    in->is_app_limited || in->is_rwnd_limited || cubo_is_short_rtt(c)) {
+		if (c->extra_acked_pkts > 0U &&
+		    (cubo_is_short_rtt(c) || (c->flags & CUBO_FLAG_ROUND_START)))
+			c->extra_acked_pkts = cubo_is_short_rtt(c) ? 0U :
+				((c->extra_acked_pkts * 3U) >> 2);
 		return;
 	}
 
@@ -626,15 +668,24 @@ static bool cubo_update_measurements(struct cubo_state *c,
 					c->flags &= ~(cubo_u16)CUBO_FLAG_HAS_FLAT_LOSS;
 			}
 
-			/*
-			 * Detect sustained non-app-limited bottleneck shrink
-			 * (e.g., 100 Mbps -> 20 Mbps on a deep buffer without loss).
-			 */
-			if (!in->is_app_limited &&
+	/*
+	 * Detect sustained non-app-limited bottleneck shrink
+	 * (e.g., 100 Mbps -> 20 Mbps on a deep buffer without loss).
+	 * On sub-2ms paths without loss, transient 5-20ms endpoint/VM scheduling
+	 * pauses span dozens of packet-timed rounds with zero drops; require
+	 * actual packet loss on short-RTT paths before wiping max_bw!
+	 */
+			if (!in->is_app_limited && !in->is_rwnd_limited &&
 			    c->round_bw_hi > 0U && cur_bw > 0U &&
-			    !(c->flags & CUBO_FLAG_CONTESTING) &&
-			    in->cwnd >= ((cubo_core_bdp_pkts(c, mss) * 3U) >> 2)) {
-				if (c->round_bw_hi < ((cur_bw * 3U) >> 2)) {
+			    !(c->flags & CUBO_FLAG_CONTESTING)) {
+				cubo_u32 bdp34 = (cubo_core_bdp_pkts(c, mss) * 3U) >> 2;
+				bool pipe_loaded = in->cwnd >= bdp34 &&
+					(c->round_delivered >= cubo_max(bdp34 >> 1, 4U) ||
+					 in->packets_in_flight >= cubo_max(bdp34 >> 1, 4U) ||
+					 c->round_losses > 0U) &&
+					(!cubo_is_short_rtt(c) || c->round_losses > 0U);
+
+				if (pipe_loaded && c->round_bw_hi < ((cur_bw * 3U) >> 2)) {
 					c->stall_rounds++;
 					if (c->stall_rounds >= 3U ||
 					    (c->stall_rounds >= 2U &&
@@ -656,6 +707,8 @@ static bool cubo_update_measurements(struct cubo_state *c,
 				} else {
 					c->stall_rounds = 0U;
 				}
+			} else if (in->is_rwnd_limited) {
+				c->stall_rounds = 0U;
 			}
 		}
 
@@ -683,12 +736,49 @@ static bool cubo_update_measurements(struct cubo_state *c,
 		return bw_contracted;
 
 	delivered_bytes = (cubo_u64)in->rs_delivered * (cubo_u64)mss;
-	bw_sample = cubo_div_u64_u32(delivered_bytes * CUBO_BW_USEC_NUM,
-				     (cubo_u32)in->rs_interval_us);
+	{
+		cubo_u32 eff_interval_us = (cubo_u32)in->rs_interval_us;
+
+		/*
+		 * Filter sub-RTT ACK compression spikes: on sub-2ms paths, ACK
+		 * coalescing frequently compresses rs_interval_us below actual
+		 * RTT, fabricating 1.3-2.0x phantom bandwidth spikes.
+		 */
+		if ((c->flags & CUBO_FLAG_HAS_RTT) && c->min_rtt_us > 0U) {
+			cubo_u32 floor_int = c->min_rtt_us;
+			if (cubo_is_short_rtt(c) && in->rs_rtt_us > (cubo_s32)floor_int)
+				floor_int = cubo_min((cubo_u32)in->rs_rtt_us,
+						     c->min_rtt_us + (c->min_rtt_us >> 1));
+			if (eff_interval_us < floor_int)
+				eff_interval_us = floor_int;
+		}
+		bw_sample = cubo_div_u64_u32(delivered_bytes * CUBO_BW_USEC_NUM,
+					     eff_interval_us);
+	}
 	if (bw_sample == 0 && delivered_bytes > 0)
 		bw_sample = 1ULL;
 	if (bw_sample > (cubo_u64)U32_MAX)
 		bw_sample = (cubo_u64)U32_MAX;
+	if (cubo_is_short_rtt(c)) {
+		cubo_u32 sane_cap = cubo_max_sane_bw_64(c, in);
+
+		if (bw_sample > (cubo_u64)sane_cap)
+			bw_sample = (cubo_u64)sane_cap;
+		/*
+		 * Reject phantom ACK-compression spikes after an rwnd pause or
+		 * when pacing rate itself was much lower than the reported burst.
+		 */
+		if (in->is_rwnd_limited && cur_bw > 0U &&
+		    bw_sample > (cubo_u64)cur_bw)
+			bw_sample = (cubo_u64)cur_bw;
+		if (c->phase == CUBO_PHASE_ACTIVE_PROBE &&
+		    in->current_pacing_rate > 0ULL) {
+			cubo_u64 pace_64 = (in->current_pacing_rate >> CUBO_BW_SHIFT) + 1ULL;
+			cubo_u64 pace_cap = (pace_64 * 276ULL) >> CUBO_GAIN_SHIFT; /* ~1.08x */
+			if (bw_sample > pace_cap && pace_cap > 0ULL)
+				bw_sample = pace_cap;
+		}
+	}
 
 	if (!in->is_app_limited && (cubo_u32)bw_sample > c->round_bw_hi)
 		c->round_bw_hi = (cubo_u32)bw_sample;
@@ -828,10 +918,33 @@ static void cubo_check_fast_start_done(struct cubo_state *c,
 	bool severe_queue;
 	bool plateau = false;
 
-	if (c->phase != CUBO_PHASE_FAST_START || !(c->flags & CUBO_FLAG_ROUND_START))
+	if (c->phase != CUBO_PHASE_FAST_START)
 		return;
 
 	cur_bw = cubo_minmax_get(&c->max_bw);
+
+	/*
+	 * Immediate mid-round exit on sub-2ms paths when a burst overflow or
+	 * visible standing queue already appeared, instead of waiting for the
+	 * rest of a 2.77x overshot flight to drop.
+	 */
+	if (!(c->flags & CUBO_FLAG_ROUND_START)) {
+		if (cubo_is_short_rtt(c) && cur_bw > 0U && c->round_cnt >= 2U &&
+		    ((in->rs_losses > 0 && (c->round_losses >= 4U || cubo_is_ack_queued(c, in))) ||
+		     (c->round_cnt >= 4U && cubo_is_ack_queued(c, in) &&
+		      in->rs_rtt_us > (cubo_s32)(c->min_rtt_us * 2U)))) {
+			cubo_u32 init_rate = cur_bw;
+			if (in->rs_losses > 0 && cubo_is_ack_queued(c, in)) {
+				cubo_u32 keep = 100U - cubo_min(params->cong_loss_pct, 50U);
+				init_rate = (cubo_u32)cubo_div_u64_u32(
+					(cubo_u64)cur_bw * (cubo_u64)keep, 100U);
+			}
+			c->round_delivered = 0U;
+			c->round_losses = 0U;
+			cubo_enter_active_probe(c, init_rate);
+		}
+		return;
+	}
 
 	heavy_queued_loss = (c->round_losses >= 4U &&
 		((cubo_u32)c->round_losses * 100U >=
@@ -840,7 +953,12 @@ static void cubo_check_fast_start_done(struct cubo_state *c,
 		/* An RTT sample can show queue growth ahead of smoothed RTT. */
 		(cubo_is_ack_queued(c, in) && c->round_losses >= 8U &&
 		 ((cubo_u32)c->round_losses * 100U >=
-		  (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 15U));
+		  (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 15U)) ||
+		/* Hard policer / shallow sub-2.5ms path dropping heavily at flat RTT */
+		(cubo_is_short_rtt(c) && c->round_cnt >= 3U &&
+		 c->round_losses >= 8U &&
+		 ((cubo_u32)c->round_losses * 100U >=
+		  (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 10U));
 
 	severe_queue = c->round_cnt >= 4U &&
 		(c->flags & CUBO_FLAG_HAS_RTT) &&
@@ -964,10 +1082,16 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 		    feedback_ok && !in->is_app_limited && in->rs_rtt_us > 0 &&
 		    in->rs_delivered > 0 && in->rs_interval_us > 0 &&
 		    (cubo_s32)(in->prior_delivered - c->probe_delivered) >= 0) {
+			cubo_u32 eff_int = (cubo_u32)in->rs_interval_us;
 			cubo_u64 bytes = (cubo_u64)in->rs_delivered * cubo_safe_mss(in->mss);
-			cubo_u64 sample = cubo_div_u64_u32(bytes * CUBO_BW_USEC_NUM,
-							  (cubo_u32)in->rs_interval_us);
-			cubo_u32 validated = (cubo_u32)cubo_min(sample, (cubo_u64)c->target_rate);
+			cubo_u64 sample;
+			cubo_u32 validated;
+
+			if ((c->flags & CUBO_FLAG_HAS_RTT) && c->min_rtt_us > 0U &&
+			    eff_int < c->min_rtt_us)
+				eff_int = c->min_rtt_us;
+			sample = cubo_div_u64_u32(bytes * CUBO_BW_USEC_NUM, eff_int);
+			validated = (cubo_u32)cubo_min(sample, (cubo_u64)c->target_rate);
 
 			if (validated > c->safe_rate &&
 			    (validated - c->safe_rate) * 2ULL >=
@@ -1063,10 +1187,11 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 		return;
 	}
 
-	if (cubo_is_short_rtt(c) && in->srtt_us <= CUBO_SHORT_RTT_US &&
+	delay_flat = !cubo_is_ack_queued(c, in);
+
+	if (cubo_is_short_rtt(c) && delay_flat &&
 	    cur_bw > 0U && c->flat_loss_state < CUBO_FLAT_LOSS_PLATEAU &&
-	    (in->rs_losses > 0 || in->ca_state == CUBO_CA_RECOVERY) &&
-	    !cubo_is_ack_queued(c, in)) {
+	    (in->rs_losses > 0 || in->ca_state == CUBO_CA_RECOVERY)) {
 		cubo_start_short_loss_hold(c, in, cur_bw);
 		return;
 	}
@@ -1096,7 +1221,6 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	active_flow = !in->is_app_limited ||
 		      in->is_cwnd_limited ||
 		      in->packets_in_flight >= cubo_max(bdp >> 1, 2U);
-	delay_flat = !cubo_is_ack_queued(c, in);
 	delay_elevated = cubo_is_delay_elevated(c, params, in->srtt_us);
 
 	/* Permit a small measurement while elevated delay has stopped rising. */
@@ -1120,14 +1244,15 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	/*
 	 * Detect competing neighbor flow stuffing the router queue:
 	 * Only after initial startup overshoot has settled (probe_rounds >= 3),
-	 * if RTT keeps climbing past 2x min_rtt while we already paused probing,
-	 * a neighbor flow is actively contesting the bottleneck!
+	 * if RTT keeps climbing past 2x min_rtt (plus a 1.5ms jitter guard for
+	 * sub-2ms paths) while we already paused probing, a neighbor flow is
+	 * actively contesting the bottleneck!
 	 */
 	if (delay_elevated && c->probe_rounds >= 3U &&
 	    c->prev_srtt_us > 0U &&
 	    in->rs_rtt_us > (cubo_s32)in->srtt_us &&
-	    in->srtt_us > (c->min_rtt_us << 1) &&
-	    in->srtt_us > c->prev_srtt_us + cubo_max(c->min_rtt_us >> 4, 1000U)) {
+	    in->srtt_us > cubo_max(c->min_rtt_us << 1, c->min_rtt_us + 1500U) &&
+	    in->srtt_us > c->prev_srtt_us + cubo_max(c->min_rtt_us >> 3, 1000U)) {
 		c->flags |= CUBO_FLAG_CONTESTING;
 	}
 
@@ -1241,10 +1366,13 @@ static cubo_u32 cubo_compute_target_cwnd(const struct cubo_state *c,
 	/*
 	 * Accommodate moderate standing queue in cwnd (up to 1.85x min_rtt) so
 	 * pacing rate is not prematurely cwnd-starved when sharing a queue,
-	 * while bounding self-inflicted flight on deep buffers.
+	 * while bounding self-inflicted flight on deep buffers and avoiding
+	 * explosive cwnd spikes on transient sub-2.5ms RTT jitter.
 	 */
 	if (in->srtt_us > base_rtt && base_rtt > 0U) {
-		cubo_u32 mult_q8 = (c->flags & CUBO_FLAG_CONTESTING) ? 1024U : 474U;
+		cubo_u32 mult_q8 = (c->flags & CUBO_FLAG_CONTESTING) ?
+			(cubo_is_short_rtt(c) ? 512U : 1024U) :
+			(cubo_is_short_rtt(c) ? 358U : 474U);
 		cubo_u32 max_eff = (cubo_u32)(((cubo_u64)base_rtt *
 					       (cubo_u64)mult_q8) >> CUBO_GAIN_SHIFT);
 		eff_rtt = cubo_min(in->srtt_us, max_eff);
@@ -1273,14 +1401,33 @@ static void cubo_update_pacing_rate(const struct cubo_state *c,
 
 	switch (c->phase) {
 	case CUBO_PHASE_FAST_START: {
-		cubo_u64 bw_rate = cubo_bw_to_rate_bps(
-			max_bw, params->startup_gain, in->max_pacing_rate);
-		cubo_u64 cwnd_rate = cubo_cwnd_to_rate_bps(
-			new_cwnd, in->mss, ref_rtt,
-			params->startup_gain, in->max_pacing_rate);
+		cubo_u32 start_gain = params->startup_gain;
+		cubo_u64 bw_rate;
+		cubo_u64 cwnd_rate;
 
+		if (cubo_is_short_rtt(c) && max_bw > 0U &&
+		    (bdp >= 32U || !cubo_is_delay_flat(c, in->srtt_us)))
+			start_gain = cubo_min(start_gain, 512U);
+
+		bw_rate = cubo_bw_to_rate_bps(
+			max_bw, start_gain, in->max_pacing_rate);
+		cwnd_rate = cubo_cwnd_to_rate_bps(
+			new_cwnd, in->mss, ref_rtt,
+			start_gain, in->max_pacing_rate);
+
+		/*
+		 * Once real delivery samples are established, prevent unbacked
+		 * cwnd growth from pushing pacing_rate 10x+ past wire capacity
+		 * on sub-2ms policed links.
+		 */
+		if (max_bw > 0U && c->round_cnt >= 2U && bw_rate > 0ULL) {
+			cubo_u64 max_cwnd_pace = bw_rate << 1;
+			if (cwnd_rate > max_cwnd_pace)
+				cwnd_rate = max_cwnd_pace;
+		}
 		rate = cubo_max(bw_rate, cwnd_rate);
-		if (in->current_pacing_rate > rate)
+		if (in->current_pacing_rate > rate &&
+		    (max_bw == 0U || c->round_cnt < 2U))
 			rate = in->current_pacing_rate;
 		break;
 	}
@@ -1483,8 +1630,18 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 					  in->packets_in_flight >= (cwnd >> 1)) ?
 					(cwnd + acked) : cwnd;
 			} else {
+				cubo_u32 gain_q8 = params->startup_gain;
+
+				/*
+				 * Taper FAST_START cwnd gain from 2.77x down to 2.0x on
+				 * sub-2ms paths once queuing begins or flight is already >32 pkts,
+				 * matching standard slow-start burst bounds on shallow switches.
+				 */
+				if (cubo_is_short_rtt(c) &&
+				    (bdp >= 32U || !cubo_is_delay_flat(c, in->srtt_us)))
+					gain_q8 = cubo_min(gain_q8, 512U);
 				target = (cubo_u32)(((cubo_u64)bdp *
-					params->startup_gain) >> CUBO_GAIN_SHIFT) + 4U;
+					gain_q8) >> CUBO_GAIN_SHIFT) + 4U;
 			}
 			if (cwnd < target)
 				cwnd = cubo_min(cwnd + acked, target);
@@ -1508,14 +1665,17 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		}
 
 		if (acked > 0U &&
-		    (in->is_cwnd_limited || !in->is_app_limited ||
-		     in->packets_in_flight >= (cwnd >> 1))) {
+		    (in->is_cwnd_limited ||
+		     (!in->is_app_limited && !in->is_rwnd_limited &&
+		      in->packets_in_flight >= (cwnd >> 1)))) {
 			if (cwnd < target_cwnd) {
 				cwnd = cubo_min(cwnd + acked, target_cwnd);
 			} else if (cwnd > target_cwnd + cubo_max(bdp >> 1, 8U)) {
 				/* Trim stale excess cwnd gently so future bursts are bounded */
 				cwnd -= cubo_min(acked, cwnd - target_cwnd);
 			}
+		} else if (in->is_rwnd_limited && cwnd > target_cwnd) {
+			cwnd = target_cwnd;
 		}
 	}
 
@@ -1565,7 +1725,7 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 		return cubo_max(CUBO_MIN_CWND, cwnd);
 
 	if (delay_flat && c->phase == CUBO_PHASE_ACTIVE_PROBE &&
-	    cubo_is_short_rtt(c) && srtt_us <= CUBO_SHORT_RTT_US && max_bw > 0U) {
+	    cubo_is_short_rtt(c) && max_bw > 0U) {
 		cubo_cancel_probe(c);
 		c->target_rate = c->target_rate > 0U ?
 			cubo_min(c->target_rate, max_bw) : max_bw;
@@ -1595,7 +1755,7 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 			c->target_rate = (cubo_u32)cubo_div_u64_u32(
 				(cubo_u64)anchor * cong_keep, 100U);
 			cubo_clear_flat_loss_trial(c);
-			if (c->probe_rounds >= 2U)
+			if (c->probe_rounds >= 2U && !cubo_is_short_rtt(c))
 				c->flags |= CUBO_FLAG_CONTESTING;
 			c->clean_rounds = 0U;
 		}

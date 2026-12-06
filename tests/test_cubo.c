@@ -246,6 +246,7 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 			in.is_app_limited = 0;
 			in.is_cwnd_limited = (send_pkts >= f->cwnd ||
 					      f->pacing_rate >= link->bw_bps) ? 1 : 0;
+			in.is_rwnd_limited = 0;
 
 			cubo_core_on_ack(&f->ca, &f->params, &in, &out);
 			f->cwnd = out.cwnd;
@@ -403,6 +404,7 @@ static void test_stable_hold_capacity(unsigned capacity_mbps)
 	unsigned round;
 
 	cubo_params_init_defaults(&params);
+	params.hold_delay_pct = 175U;
 	cubo_core_init(&c, in.now_us, 10000U, in.cwnd, in.mss, 0ULL, &params, NULL);
 	c.phase = CUBO_PHASE_ACTIVE_PROBE;
 	c.target_rate = delivery >> CUBO_BW_SHIFT;
@@ -499,9 +501,9 @@ static void test_probe_feedback_and_cwr(void)
 	cubo_core_on_state_change(&c, in.ca_state, in.cwnd);
 	cubo_core_on_ack(&c, &params, &in, &out);
 	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
-	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+	ASSERT_TRUE(c.target_rate == validated * (100U - params.cong_loss_pct) / 100U);
 	cubo_core_on_ack(&c, &params, &in, &out);
-	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+	ASSERT_TRUE(c.target_rate == validated * (100U - params.cong_loss_pct) / 100U);
 
 	in.ca_state = CUBO_CA_OPEN;
 	cubo_core_on_state_change(&c, in.ca_state, in.cwnd);
@@ -511,7 +513,7 @@ static void test_probe_feedback_and_cwr(void)
 	in.now_us += 30000ULL;
 	cubo_core_on_ack(&c, &params, &in, &out);
 	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
-	ASSERT_TRUE(c.target_rate == validated * 88U / 100U);
+	ASSERT_TRUE(c.target_rate == validated * (100U - params.cong_loss_pct) / 100U);
 
 	printf("[PASS] test_probe_feedback_and_cwr\n");
 }
@@ -563,9 +565,18 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 	/* 1. Sudden loss with flat delay (even with 1ms DC jitter: 2ms -> 3ms <= 2ms + 1.5ms) */
 	ss = cubo_core_ssthresh(&c, &p, 1800U, 1460U, 3000U, CUBO_CA_OPEN);
 	rate_after_flat = c.target_rate;
-	ASSERT_TRUE(rate_after_flat == rate_before * 98U / 100U);
+	ASSERT_TRUE(rate_after_flat == rate_before);
+	ASSERT_TRUE(ss == 1800U);
+
+	/* On >2.5ms RTT paths (e.g. 10ms), flat loss does the 1% dip trial */
+	c.min_rtt_us = 10000U;
+	c.flags &= ~(cubo_u16)CUBO_FLAG_EPISODE_CUT;
+	ss = cubo_core_ssthresh(&c, &p, 1800U, 1460U, 11000U, CUBO_CA_OPEN);
+	rate_after_flat = c.target_rate;
+	ASSERT_TRUE(rate_after_flat == rate_before * (100U - p.flat_loss_pct) / 100U);
 	ASSERT_TRUE(ss == 1800U);
 	ASSERT_TRUE((c.flags & CUBO_FLAG_RECOVERING_DIP) != 0);
+	c.min_rtt_us = 2000U;
 
 	/* Repeated ssthresh call in same recovery episode must NOT double-cut */
 	(void)cubo_core_ssthresh(&c, &p, 1710U, 1460U, 3000U, CUBO_CA_RECOVERY);
@@ -588,14 +599,14 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(c.target_rate >= rate_before);
 
-	/* 2. Sudden loss with elevated queuing delay (srtt = 6ms = 3x min_rtt) -> -12% gentle cut */
+	/* 2. Sudden loss with elevated queuing delay (srtt = 6ms = 3x min_rtt) -> gentle cut */
 	c.flags &= ~(cubo_u16)CUBO_FLAG_EPISODE_CUT;
 	rate_before = c.target_rate;
 	ss = cubo_core_ssthresh(&c, &p, 2000U, 1460U, 6000U, CUBO_CA_OPEN);
 	rate_after_cong = c.target_rate;
-	ASSERT_TRUE(rate_after_cong >= (cubo_minmax_get(&c.max_bw) * 87U) / 100U &&
-		    rate_after_cong <= (cubo_minmax_get(&c.max_bw) * 89U) / 100U);
-	ASSERT_TRUE(ss == (2000U * 88U) / 100U);
+	ASSERT_TRUE(rate_after_cong >= (cubo_minmax_get(&c.max_bw) * (99U - p.cong_loss_pct)) / 100U &&
+		    rate_after_cong <= (cubo_minmax_get(&c.max_bw) * (101U - p.cong_loss_pct)) / 100U);
+	ASSERT_TRUE(ss == (2000U * (100U - p.cong_loss_pct)) / 100U);
 
 	printf("[PASS] test_differentiated_loss_and_10gbps_rebound (10Gbps flat=-2%%+rebound, queued=-12%%)\n");
 }
@@ -666,7 +677,8 @@ static void test_persistent_flat_loss_cooldown(void)
 
 	/* Queued congestion overrides a pending flat-loss trial. */
 	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, 40000U,
-				      CUBO_CA_RECOVERY) == 880U);
+				      CUBO_CA_RECOVERY) ==
+		    in.cwnd * (100U - p.cong_loss_pct) / 100U);
 	ASSERT_TRUE(!(c.flags & CUBO_FLAG_RECOVERING_DIP));
 
 	printf("[PASS] test_persistent_flat_loss_cooldown (30%% loss)\n");
@@ -783,8 +795,8 @@ static void test_ref_rtt_and_idle_restart_and_undo(void)
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE((c.flags & CUBO_FLAG_IDLE_RESTART) == 0);
 
-	/* After > 10s with standing queue (srtt=40ms > 25ms), enter REF_RTT */
-	in.now_us += 11000000ULL;
+	/* After > probe_rtt_interval_ms with standing queue (srtt=40ms > 25ms), enter REF_RTT */
+	in.now_us += ((cubo_u64)p.probe_rtt_interval_ms + 1000ULL) * 1000ULL;
 	in.rs_rtt_us = 40000;
 	in.srtt_us = 40000U;
 	in.cwnd = 260U;
@@ -849,7 +861,7 @@ static void test_ref_rtt_abort_and_permanent_rtt_shift(void)
 	c.target_rate = cubo_minmax_get(&c.max_bw);
 
 	/* 1. Enter REF_RTT then suffer loss -> must abort without restoring 260 */
-	in.now_us += 11000000ULL;
+	in.now_us += ((cubo_u64)p.probe_rtt_interval_ms + 1000ULL) * 1000ULL;
 	in.rs_rtt_us = 40000;
 	in.srtt_us = 40000U;
 	in.cwnd = 260U;
@@ -873,7 +885,7 @@ static void test_ref_rtt_abort_and_permanent_rtt_shift(void)
 	cubo_core_on_state_change(&c, CUBO_CA_OPEN, out.cwnd);
 
 	/* 2. Permanent route shift from 20ms to 40ms updates min_rtt after drained dwell */
-	in.now_us += 11000000ULL;
+	in.now_us += ((cubo_u64)p.probe_rtt_interval_ms + 1000ULL) * 1000ULL;
 	in.ca_state = CUBO_CA_OPEN;
 	in.rs_losses = 0;
 	in.rs_rtt_us = 65000;
@@ -1279,6 +1291,7 @@ static void test_competes_with_cubic_flow(void)
 			in.ca_state = cubo_state;
 			in.is_app_limited = 0;
 			in.is_cwnd_limited = 1;
+			in.is_rwnd_limited = 0;
 
 			cubo_core_on_ack(&ca, &params, &in, &out);
 			cubo_cwnd = out.cwnd;

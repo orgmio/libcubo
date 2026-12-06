@@ -27,20 +27,22 @@
 #define CUBO_BW_USEC_NUM	15625ULL
 
 /* Default algorithm gains & ratios (in 1/256 fixed-point units) */
-#define CUBO_FAST_GAIN		739U	/* 2.89x fast pipe opening */
-#define CUBO_PROBE_GAIN		320U	/* 1.25x continuous active probing */
+#define CUBO_FAST_GAIN		709U	/* ~2.77x fast pipe opening */
+#define CUBO_PROBE_GAIN		340U	/* ~1.33x continuous active probing */
 #define CUBO_HOLD_GAIN		256U	/* 1.00x smart steady-pressure hold */
 #define CUBO_GENTLE_RELIEF_GAIN	244U	/* ~0.953x subtle relief on bloated queue */
 #define CUBO_REF_RTT_GAIN	192U	/* 0.75x lightweight min_rtt refresh */
 
 /* Default algorithm thresholds */
-#define CUBO_DEFAULT_PLATEAU_ROUNDS	3U
+#define CUBO_DEFAULT_PLATEAU_ROUNDS	2U
 #define CUBO_MAX_PLATEAU_ROUNDS		31U
 #define CUBO_BW_WIN_ROUNDS		8U
 #define CUBO_FAST_FLAT_ROUNDS		2U
-#define CUBO_REF_RTT_INTERVAL_MS	10000U
-#define CUBO_REF_RTT_DURATION_MS	160U
-#define CUBO_DEFAULT_HOLD_DELAY_PCT	175U	/* 1.75x min_rtt smart steady hold */
+#define CUBO_REF_RTT_INTERVAL_MS	15000U
+#define CUBO_REF_RTT_DURATION_MS	120U
+#define CUBO_DEFAULT_HOLD_DELAY_PCT	225U	/* 2.25x min_rtt throughput-first steady hold */
+#define CUBO_DEFAULT_FLAT_LOSS_PCT	1U	/* 1% trial dip on flat-delay loss */
+#define CUBO_DEFAULT_CONG_LOSS_PCT	10U	/* 10% gentle backoff on queued congestion */
 #define CUBO_LOW_QUEUE_FLOOR_US		1500U	/* 1.5 ms jitter guard on low-RTT LAN/DC */
 #define CUBO_MIN_CWND			4U	/* >= 4 pkts preserves 3-SACK fast recovery */
 #define CUBO_INFINITE_SSTHRESH		0x7fffffffU
@@ -142,11 +144,11 @@ struct cubo_state {
 
 /* Tunable parameters (populated from kernel module_param or defaults) */
 struct cubo_params {
-	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 739) */
-	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 320) */
-	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 2%) */
-	cubo_u32 cong_loss_pct;		/* Queued congestion loss drop % (default 14%) */
-	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 175%) */
+	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 709) */
+	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 340) */
+	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 1%) */
+	cubo_u32 cong_loss_pct;		/* Queued congestion loss drop % (default 10%) */
+	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 225%) */
 	cubo_u32 probe_rtt_interval_ms;	/* min_rtt expiration interval (ms) */
 	cubo_u32 probe_rtt_duration_ms;	/* REF_RTT dwell duration (ms) */
 	cubo_u32 plateau_rounds;	/* Matching lossy rounds before holding */
@@ -175,6 +177,7 @@ struct cubo_ack_in {
 	cubo_u8  ca_state;		/* enum cubo_ca_state */
 	cubo_u8  is_app_limited;	/* rs->is_app_limited */
 	cubo_u8  is_cwnd_limited;	/* tcp_is_cwnd_limited(sk) */
+	cubo_u8  is_rwnd_limited;	/* receiver window limited */
 };
 
 /* Output decisions to apply back onto struct sock / struct tcp_sock */
@@ -188,8 +191,8 @@ static inline void cubo_params_init_defaults(struct cubo_params *p)
 	p->startup_gain = CUBO_FAST_GAIN;
 	p->probe_gain = CUBO_PROBE_GAIN;
 	p->plateau_rounds = CUBO_DEFAULT_PLATEAU_ROUNDS;
-	p->flat_loss_pct = 2U;
-	p->cong_loss_pct = 12U;
+	p->flat_loss_pct = CUBO_DEFAULT_FLAT_LOSS_PCT;
+	p->cong_loss_pct = CUBO_DEFAULT_CONG_LOSS_PCT;
 	p->hold_delay_pct = CUBO_DEFAULT_HOLD_DELAY_PCT;
 	p->probe_rtt_interval_ms = CUBO_REF_RTT_INTERVAL_MS;
 	p->probe_rtt_duration_ms = CUBO_REF_RTT_DURATION_MS;

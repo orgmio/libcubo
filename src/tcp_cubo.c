@@ -60,42 +60,42 @@ static inline void cubo_snd_cwnd_set(struct tcp_sock *tp, u32 val)
 static uint param_startup_gain __read_mostly = CUBO_FAST_GAIN;
 module_param_named(startup_gain, param_startup_gain, uint, 0644);
 MODULE_PARM_DESC(startup_gain,
-		 "Fast-start pacing/cwnd gain in 1/256 units (default 739 = 2.89x)");
+		 "Fast-start pacing/cwnd gain in 1/256 units (default 709 = 2.77x)");
 
 static uint param_probe_gain __read_mostly = CUBO_PROBE_GAIN;
 module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
-		 "Continuous active probing gain in 1/256 units (default 320 = 1.25x)");
+		 "Continuous active probing gain in 1/256 units (default 340 = 1.33x)");
 
 static uint param_plateau_rounds __read_mostly = CUBO_DEFAULT_PLATEAU_ROUNDS;
 module_param_named(plateau_rounds, param_plateau_rounds, uint, 0644);
 MODULE_PARM_DESC(plateau_rounds,
-		 "Matching lossy rounds before plateau hold (2-31, default 3)");
+		 "Matching lossy rounds before plateau hold (2-31, default 2)");
 
-static uint param_flat_loss_pct __read_mostly = 2U;
+static uint param_flat_loss_pct __read_mostly = CUBO_DEFAULT_FLAT_LOSS_PCT;
 module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);
 MODULE_PARM_DESC(flat_loss_pct,
-		 "Rate reduction % on sudden loss with flat delay (1-2, default 2)");
+		 "Rate reduction % on sudden loss with flat delay (1-2, default 1)");
 
-static uint param_cong_loss_pct __read_mostly = 12U;
+static uint param_cong_loss_pct __read_mostly = CUBO_DEFAULT_CONG_LOSS_PCT;
 module_param_named(cong_loss_pct, param_cong_loss_pct, uint, 0644);
 MODULE_PARM_DESC(cong_loss_pct,
-		 "Gentle rate backoff % on queued congestion loss (default 12)");
+		 "Gentle rate backoff % on queued congestion loss (default 10)");
 
 static uint param_hold_delay_pct __read_mostly = CUBO_DEFAULT_HOLD_DELAY_PCT;
 module_param_named(hold_delay_pct, param_hold_delay_pct, uint, 0644);
 MODULE_PARM_DESC(hold_delay_pct,
-		 "Smart steady-pressure hold threshold in % of min_rtt (0=off, default 175)");
+		 "Smart steady-pressure hold threshold in % of min_rtt (0=off, default 225)");
 
 static uint param_probe_rtt_interval_ms __read_mostly = CUBO_REF_RTT_INTERVAL_MS;
 module_param_named(probe_rtt_interval_ms, param_probe_rtt_interval_ms, uint, 0644);
 MODULE_PARM_DESC(probe_rtt_interval_ms,
-		 "min_rtt refresh interval in milliseconds (default 10000)");
+		 "min_rtt refresh interval in milliseconds (default 15000)");
 
 static uint param_probe_rtt_duration_ms __read_mostly = CUBO_REF_RTT_DURATION_MS;
 module_param_named(probe_rtt_duration_ms, param_probe_rtt_duration_ms, uint, 0644);
 MODULE_PARM_DESC(probe_rtt_duration_ms,
-		 "REF_RTT dwell duration in milliseconds (default 160)");
+		 "REF_RTT dwell duration in milliseconds (default 120)");
 
 static void cubo_load_params(struct cubo_params *p)
 {
@@ -166,6 +166,9 @@ static void cubo_handle_cong_control(struct sock *sk, const struct rate_sample *
 	in.ca_state = inet_csk(sk)->icsk_ca_state;
 	in.is_app_limited = rs->is_app_limited ? 1 : 0;
 	in.is_cwnd_limited = tcp_is_cwnd_limited(sk) ? 1 : 0;
+	in.is_rwnd_limited = (tp->snd_wnd > 0 &&
+			      (u64)in.packets_in_flight * (u64)max_t(u32, in.mss, 1U) +
+			      (u64)max_t(u32, in.mss, 1U) >= (u64)tp->snd_wnd) ? 1 : 0;
 
 	cubo_core_on_ack(ca, &params, &in, &out);
 
