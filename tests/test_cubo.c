@@ -96,14 +96,21 @@ static void sim_flow_init(struct sim_flow *f, const struct sim_link *link)
 		       0ULL, &f->params, &f->pacing_rate);
 }
 
+struct sim_round {
+	cubo_u32 sent;
+	cubo_u32 delivered;
+	cubo_u32 lost;
+	cubo_u32 rtt_us;
+	cubo_u64 interval_us;
+};
+
 /*
  * Simulate one round-trip interval against a single-bottleneck fluid queue.
- * Models pacing-limited sending, bottleneck capacity cap, queuing delay,
- * queue tail-drop (or zero-buffer policer), and optional random packet loss.
+ * Queue occupancy is estimated within each round.
  */
-static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
-			     cubo_u32 rand_seed_step,
-			     cubo_u32 *out_lost, cubo_u32 *out_rtt_us)
+static struct sim_round sim_link_round(const struct sim_link *link,
+				       cubo_u64 pacing_rate, cubo_u32 cwnd,
+				       cubo_u32 rand_seed_step)
 {
 	cubo_u64 link_pkts_per_rtt;
 	cubo_u64 paced_pkts_per_rtt;
@@ -114,20 +121,18 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	cubo_u32 queue_pkts = 0U;
 	cubo_u32 rtt_us;
 	cubo_u64 interval_us;
-	cubo_u32 ack_chunks;
-	cubo_u32 chunk_idx;
 
 	link_pkts_per_rtt = (link->bw_bps * (cubo_u64)link->prop_rtt_us) /
 			    ((cubo_u64)USEC_PER_SEC * (cubo_u64)link->mss);
 	if (link_pkts_per_rtt < 1ULL)
 		link_pkts_per_rtt = 1ULL;
 
-	paced_pkts_per_rtt = (f->pacing_rate * (cubo_u64)link->prop_rtt_us) /
+	paced_pkts_per_rtt = (pacing_rate * (cubo_u64)link->prop_rtt_us) /
 			     ((cubo_u64)USEC_PER_SEC * (cubo_u64)link->mss);
 	if (paced_pkts_per_rtt < 1ULL)
 		paced_pkts_per_rtt = 1ULL;
 
-	send_pkts = f->cwnd;
+	send_pkts = cwnd;
 	if ((cubo_u64)send_pkts > paced_pkts_per_rtt)
 		send_pkts = (cubo_u32)paced_pkts_per_rtt;
 	if (send_pkts < 2U)
@@ -171,9 +176,31 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	if (interval_us < (cubo_u64)rtt_us)
 		interval_us = (cubo_u64)rtt_us;
 
+	return (struct sim_round) {
+		.sent = send_pkts,
+		.delivered = delivered_pkts,
+		.lost = tail_drops + rand_drops,
+		.rtt_us = rtt_us,
+		.interval_us = interval_us,
+	};
+}
+
+static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
+			     cubo_u32 rand_seed_step,
+			     cubo_u32 *out_lost, cubo_u32 *out_rtt_us)
+{
+	struct sim_round sample = sim_link_round(link, f->pacing_rate, f->cwnd,
+						rand_seed_step);
+	cubo_u32 send_pkts = sample.sent;
+	cubo_u32 delivered_pkts = sample.delivered;
+	cubo_u32 rtt_us = sample.rtt_us;
+	cubo_u64 interval_us = sample.interval_us;
+	cubo_u32 ack_chunks;
+	cubo_u32 chunk_idx;
+
 	f->srtt_us = (f->srtt_us * 7U + rtt_us) / 8U;
 
-	if (tail_drops + rand_drops > 0U) {
+	if (sample.lost > 0U) {
 		f->ssthresh = cubo_core_ssthresh(&f->ca, &f->params, f->cwnd,
 						 link->mss, f->srtt_us,
 						 f->ca_state);
@@ -191,7 +218,7 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 		for (chunk_idx = 0; chunk_idx < ack_chunks; chunk_idx++) {
 			cubo_u32 chunk_deliv = delivered_pkts / ack_chunks +
 				(chunk_idx < (delivered_pkts % ack_chunks) ? 1U : 0U);
-			cubo_u32 chunk_loss = (chunk_idx == 0) ? (tail_drops + rand_drops) : 0U;
+			cubo_u32 chunk_loss = (chunk_idx == 0) ? sample.lost : 0U;
 			cubo_u32 inflight = send_pkts > (chunk_idx + 1U) * chunk_deliv ?
 				send_pkts - (chunk_idx + 1U) * chunk_deliv : 0U;
 			struct cubo_ack_in in;
@@ -227,7 +254,7 @@ static double sim_step_round(struct sim_flow *f, const struct sim_link *link,
 	}
 
 	if (out_lost)
-		*out_lost = tail_drops + rand_drops;
+		*out_lost = sample.lost;
 	if (out_rtt_us)
 		*out_rtt_us = rtt_us;
 
@@ -429,10 +456,10 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 {
 	/*
 	 * Verify 10 Gbps Google Cloud-like datacenter path (2 ms RTT):
-	 * 1) Sudden loss with flat delay reduces target_rate by 5% (9500 Mbps)
-	 *    and rebounds right back to >= 10 Gbps when delay stays flat;
-	 * 2) Sudden loss with elevated delay reduces target_rate gently by 14%
-	 *    (~8600 Mbps) instead of CUBIC's 30% cut.
+	 * 1) Sudden loss with flat delay reduces target_rate by 2% (9800 Mbps)
+	 *    and recovers after a clean observation round;
+	 * 2) Sudden loss with elevated delay reduces target_rate gently by 12%
+	 *    (~8800 Mbps) instead of CUBIC's 30% cut.
 	 */
 	struct cubo_state c;
 	struct cubo_params p;
@@ -472,16 +499,15 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 	/* 1. Sudden loss with flat delay (even with 1ms DC jitter: 2ms -> 3ms <= 2ms + 1.5ms) */
 	ss = cubo_core_ssthresh(&c, &p, 1800U, 1460U, 3000U, CUBO_CA_OPEN);
 	rate_after_flat = c.target_rate;
-	ASSERT_TRUE(rate_after_flat >= (rate_before * 94U) / 100U &&
-		    rate_after_flat <= (rate_before * 96U) / 100U);
-	ASSERT_TRUE(ss >= 1700U);
+	ASSERT_TRUE(rate_after_flat == rate_before * 98U / 100U);
+	ASSERT_TRUE(ss == 1800U);
 	ASSERT_TRUE((c.flags & CUBO_FLAG_RECOVERING_DIP) != 0);
 
 	/* Repeated ssthresh call in same recovery episode must NOT double-cut */
 	(void)cubo_core_ssthresh(&c, &p, 1710U, 1460U, 3000U, CUBO_CA_RECOVERY);
 	ASSERT_TRUE(c.target_rate == rate_after_flat);
 
-	/* Next clean round with flat delay rebounds speed right back up! */
+	/* Skip the partial round, then rebound after one complete clean round. */
 	cubo_core_on_state_change(&c, CUBO_CA_OPEN, 1750U);
 	in.now_us += 2000ULL;
 	in.prior_delivered = in.delivered;
@@ -490,6 +516,11 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 	in.srtt_us = 2100U;
 	in.rs_rtt_us = 2100;
 	in.ca_state = CUBO_CA_OPEN;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.target_rate == rate_after_flat);
+	in.now_us += 2000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 1712U;
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(c.target_rate >= rate_before);
 
@@ -502,7 +533,77 @@ static void test_differentiated_loss_and_10gbps_rebound(void)
 		    rate_after_cong <= (cubo_minmax_get(&c.max_bw) * 89U) / 100U);
 	ASSERT_TRUE(ss == (2000U * 88U) / 100U);
 
-	printf("[PASS] test_differentiated_loss_and_10gbps_rebound (10Gbps flat=-5%%+rebound, queued=-12%%)\n");
+	printf("[PASS] test_differentiated_loss_and_10gbps_rebound (10Gbps flat=-2%%+rebound, queued=-12%%)\n");
+}
+
+static void test_persistent_flat_loss_cooldown(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in = {
+		.now_us = 1000000ULL,
+		.delivered = 700U,
+		.rs_delivered = 700U,
+		.rs_losses = 300,
+		.rs_interval_us = 20000,
+		.rs_rtt_us = 20000,
+		.srtt_us = 20000U,
+		.cwnd = 1000U,
+		.cwnd_clamp = 1000000U,
+		.mss = 1460U,
+		.ca_state = CUBO_CA_RECOVERY,
+	};
+	struct cubo_ack_out out;
+	cubo_u32 rate, deadline;
+	unsigned int round;
+
+	cubo_params_init_defaults(&p);
+	p.flat_loss_pct = 1U;
+	cubo_core_init(&c, in.now_us, in.srtt_us, in.cwnd, in.mss, 0U, &p, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = 800000U;
+	c.next_rtt_delivered = in.delivered;
+	c.round_delivered = 700U;
+	c.round_losses = 300U;
+
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us,
+				      CUBO_CA_OPEN) == in.cwnd);
+	ASSERT_TRUE(c.target_rate == 792000U);
+
+	for (round = 0U; round < 2U; round++) {
+		in.now_us += 20000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += in.rs_delivered;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		if (round == 0U)
+			ASSERT_TRUE(c.target_rate == 792000U);
+	}
+	ASSERT_TRUE(c.target_rate == 800000U);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_RECOVERING_DIP));
+	deadline = (cubo_u32)(in.now_us / 1000ULL) + 1000U;
+	ASSERT_TRUE(c.flat_loss_until_ms == deadline);
+
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, in.cwnd);
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us,
+				      CUBO_CA_OPEN) == in.cwnd);
+	ASSERT_TRUE(c.target_rate == 800000U);
+	ASSERT_TRUE(c.flat_loss_until_ms == deadline);
+
+	in.now_us = (cubo_u64)deadline * 1000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += in.rs_delivered;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	rate = c.target_rate;
+	(void)cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us, CUBO_CA_OPEN);
+	ASSERT_TRUE(c.target_rate == (cubo_u64)rate * 99U / 100U);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_RECOVERING_DIP);
+
+	/* Queued congestion overrides a pending flat-loss trial. */
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, 40000U,
+				      CUBO_CA_RECOVERY) == 880U);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_RECOVERING_DIP));
+
+	printf("[PASS] test_persistent_flat_loss_cooldown (30%% loss)\n");
 }
 
 static void test_cloud_policer_zero_queue_saturation(void)
@@ -510,7 +611,7 @@ static void test_cloud_policer_zero_queue_saturation(void)
 	/*
 	 * Cloud token-bucket policer at 100 Mbps: zero queue buffer (buffer_pkts = 15),
 	 * drops excess packets immediately without raising RTT.
-	 * cubo's -5% dip + gentle rebound should hug ~95%+ of the 100 Mbps cap!
+	 * cubo's flat-loss trial should hug ~95%+ of the 100 Mbps cap!
 	 */
 	struct sim_link link = {
 		.bw_bps = 12500000ULL, /* 100 Mbps hard policer */
@@ -1137,6 +1238,70 @@ static void test_competes_with_cubic_flow(void)
 	       cubo_thr_sum, cubic_thr_sum);
 }
 
+static void test_bbr_v1_probe_bw_policer(void)
+{
+	/*
+	 * Compare steady-state pacing against the BBRv1 ProbeBW gain cycle.
+	 * A hard policer drops probe excess, so no queue carries that excess
+	 * into the drain round. The model starts with a full bandwidth
+	 * estimate and omits STARTUP, ProbeRTT and policer detection.
+	 */
+	static const cubo_u32 gain_pct[] = { 125U, 75U, 100U, 100U,
+					     100U, 100U, 100U, 100U };
+	const struct sim_link link = {
+		.bw_bps = 12500000ULL,
+		.prop_rtt_us = 40000U,
+		.buffer_pkts = 0U,
+		.mss = 1250U,
+	};
+	const cubo_u32 cycle_rounds = sizeof(gain_pct) / sizeof(gain_pct[0]);
+	const cubo_u32 sample_rounds = 10U * cycle_rounds;
+	struct sim_flow cubo;
+	struct cubo_minmax bbr_bw;
+	cubo_u32 round;
+	cubo_u32 cubo_low = 0U, bbr_low = 0U;
+	cubo_u32 cubo_lost = 0U, bbr_lost = 0U;
+	double cubo_total = 0.0, bbr_total = 0.0;
+
+	sim_flow_init(&cubo, &link);
+	for (round = 1U; round <= 80U; round++)
+		(void)sim_step_round(&cubo, &link, round, NULL, NULL);
+	ASSERT_TRUE(cubo.ca.phase == CUBO_PHASE_ACTIVE_PROBE);
+
+	cubo_minmax_reset(&bbr_bw, 0U, (cubo_u32)link.bw_bps);
+	for (round = 0U; round < sample_rounds; round++) {
+		cubo_u32 bw = cubo_minmax_get(&bbr_bw);
+		cubo_u64 pacing_rate = (cubo_u64)bw *
+			gain_pct[round % cycle_rounds] / 100U;
+		cubo_u32 cwnd = (cubo_u32)(2ULL * bw * link.prop_rtt_us /
+			((cubo_u64)USEC_PER_SEC * link.mss));
+		struct sim_round bbr = sim_link_round(&link, pacing_rate, cwnd, round);
+		double bbr_rate = (double)bbr.delivered * link.mss *
+			USEC_PER_SEC / (double)bbr.interval_us;
+		cubo_u32 lost;
+		double cubo_rate = sim_step_round(&cubo, &link, round, &lost, NULL);
+
+		cubo_minmax_running_max(&bbr_bw, 10U, round + 1U, (cubo_u32)bbr_rate);
+		cubo_total += cubo_rate;
+		bbr_total += bbr_rate;
+		cubo_lost += lost;
+		bbr_lost += bbr.lost;
+		cubo_low += cubo_rate < (double)link.bw_bps * 0.90;
+		bbr_low += bbr_rate < (double)link.bw_bps * 0.90;
+	}
+
+	ASSERT_TRUE(bbr_low == sample_rounds / cycle_rounds);
+	ASSERT_TRUE(bbr_lost == 1000U);
+	ASSERT_TRUE(cubo_low == 0U);
+	ASSERT_TRUE(cubo_total / sample_rounds >= (double)link.bw_bps * 0.95);
+	printf("[PASS] test_bbr_v1_probe_bw_policer "
+	       "(avg Mbps: Cubo %.2f, BBRv1 model %.2f; "
+	       "rounds below 90%%: %u vs %u; dropped packets: %u vs %u)\n",
+	       cubo_total * 8.0 / (1e6 * sample_rounds),
+	       bbr_total * 8.0 / (1e6 * sample_rounds),
+	       cubo_low, bbr_low, cubo_lost, bbr_lost);
+}
+
 int main(void)
 {
 	test_minmax_wraparound();
@@ -1146,6 +1311,7 @@ int main(void)
 	test_stable_hold_capacity(500U);
 	test_probe_feedback_and_cwr();
 	test_differentiated_loss_and_10gbps_rebound();
+	test_persistent_flat_loss_cooldown();
 	test_cloud_policer_zero_queue_saturation();
 	test_smart_hold_on_deep_buffer();
 	test_ref_rtt_and_idle_restart_and_undo();
@@ -1155,6 +1321,7 @@ int main(void)
 	test_rto_tail_loss_self_healing();
 	test_startup_handshake_and_pacing_ramp();
 	test_competes_with_cubic_flow();
+	test_bbr_v1_probe_bw_policer();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }

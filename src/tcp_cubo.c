@@ -3,8 +3,7 @@
  * tcp_cubo.c - Linux kernel TCP congestion control module for cubo
  *
  * cubo uses fast pipe opening, continuous active bandwidth probing with smart
- * steady-pressure hold, and differentiated loss backoff (-5% on non-queued
- * loss with rapid rebound vs -14% gentle backoff on queued congestion).
+ * steady-pressure hold, and differentiated loss backoff with a short trial and cooldown for flat RTT.
  */
 
 #include <linux/inet_diag.h>
@@ -68,10 +67,10 @@ module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
 		 "Continuous active probing gain in 1/256 units (default 320 = 1.25x)");
 
-static uint param_flat_loss_pct __read_mostly = 5U;
+static uint param_flat_loss_pct __read_mostly = 2U;
 module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);
 MODULE_PARM_DESC(flat_loss_pct,
-		 "Rate reduction % on sudden loss with flat delay (default 5)");
+		 "Rate reduction % on sudden loss with flat delay (1-2, default 2)");
 
 static uint param_cong_loss_pct __read_mostly = 12U;
 module_param_named(cong_loss_pct, param_cong_loss_pct, uint, 0644);
@@ -97,7 +96,7 @@ static void cubo_load_params(struct cubo_params *p)
 {
 	p->startup_gain = clamp_t(u32, READ_ONCE(param_startup_gain), 256U, 2048U);
 	p->probe_gain = clamp_t(u32, READ_ONCE(param_probe_gain), 257U, 1024U);
-	p->flat_loss_pct = clamp_t(u32, READ_ONCE(param_flat_loss_pct), 1U, 50U);
+	p->flat_loss_pct = clamp_t(u32, READ_ONCE(param_flat_loss_pct), 1U, 2U);
 	p->cong_loss_pct = clamp_t(u32, READ_ONCE(param_cong_loss_pct), 5U, 70U);
 	p->hold_delay_pct = min_t(u32, READ_ONCE(param_hold_delay_pct), 10000U);
 	p->probe_rtt_interval_ms = clamp_t(u32, READ_ONCE(param_probe_rtt_interval_ms),

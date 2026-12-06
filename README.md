@@ -4,8 +4,10 @@
 
 **cubo** 是一套原生设计的现代 TCP 流量控制协议，旨在几乎任何现代网络环境（从跨国高丢包 WAN、无线聚合网络、云厂商令牌桶限速器，到数据中心网络）上提供极致的速度与吞吐表现，同时拒绝传统算法的两难妥协：
 
-- **CUBIC** 缓慢胆小的连接开启速度，以及遇到单次随机丢包就一刀砍掉 30% 窗口的脆弱表现。
+- **CUBIC** 缓慢胆小的连接开启速度，以及遇到单次随机丢包就一刀砍掉很大窗口的脆弱表现。
 - **BBR** 在长周期躺平、ACK 聚合、令牌桶限速或与激进流竞争时跑不满物理极限带宽的短板。
+
+而**cubo**拥塞控制算法：
 
 ## 工作原理
 
@@ -17,99 +19,117 @@
    - **只要有数据在发送就持续探测**：每当链路处于活跃发送状态且排队延迟健康时，`target_rate` 随 ACK 持续平滑上探（当探测速率直接转化为更高实测带宽且延迟不涨时自动倍增探测斜率，极速吃满突发扩容带宽）。
    - **智能稳压防膨胀**：当 RTT 明显升高（默认 `> 1.75x min_rtt`）且自身交付吞吐不再增长时，自动稳住当前满载速率暂停加力，避免把深缓冲区塞出数百毫秒延迟。
 3. **区分因果的丢包响应**
-   - **无延迟变化的突发丢包（随机丢包 / 云端 Policer 硬限速）**：仅轻微下调 `5%` 速率；若后续轮次丢包消退或延迟依然平稳，迅速将速率加回并继续贴顶巡航。
+   - **无延迟变化的突发丢包（随机丢包 / 云端 Policer 硬限速）**：先下调 `1–2%` 速率（默认 `2%`），再观察一个完整 RTT 轮次。若丢包率相对降幅不足 `25%`，恢复试降前的速率，随后 `1 秒` 内继续发送并暂停因平坦 RTT 下的丢包而降速。排队延迟和 ECN 仍会触发拥塞处理。
    - **伴随延迟升高的突发丢包（真实队列溢出）**：温和退让 `14%` 以排空积压队列，绝不一刀砍掉 30% 导致带宽空窗。
 4. **按需基线刷新（`REF_RTT`）**
    - 仅当 `min_rtt` 满 `10 s` 过期且持续存在排队时才短暂收敛在途包数刷新传播延迟基线；平时无排队时原地静默刷新，零吞吐损耗。
 
-## 🚀快速开始
+## 快速开始
 
-### 1. 编译 Linux 内核模块（`tcp_cubo.ko`）
+**长期使用推荐 DKMS。** 内核升级时，DKMS 可用新内核的头文件自动重建 Cubo 模块。
 
-需要安装与当前运行内核版本匹配的内核开发头文件（例如 Arch Linux 为 `linux-headers`，Debian/Ubuntu 为 `linux-headers-$(uname -r)`）：
+| 使用场景                       | 安装方式                                |
+| ------------------------------ | --------------------------------------- |
+| 长期使用，内核会升级           | **[DKMS 安装（推荐）](#dkms-安装推荐)** |
+| 只为当前内核安装，之后手动维护 | [直接安装](#直接安装)                   |
+| 临时试跑或调试                 | [临时加载](#临时加载)                   |
+
+### 安装前准备
+
+准备 C 编译器、`make` 和与当前运行内核匹配的开发头文件。用 `uname -r` 查看内核版本，确认 `/lib/modules/$(uname -r)/build` 指向对应的构建目录。以下命令均在项目源码目录执行。
+
+### DKMS 安装（推荐）
+
+先通过发行版的软件包管理器安装 DKMS，再运行以下命令。
 
 ```bash
-make module
+sudo make dkms-install && sudo modprobe tcp_cubo
 ```
 
-如需指定特定内核源码/头文件目录：
+升级内核时也要安装对应版本的开发头文件。可以用 `dkms status` 查看 `libcubo` 为哪些内核完成了安装。
+
+### 直接安装
+
+将模块安装到当前内核的系统模块目录。切换内核后，需为新内核重新安装。
 
 ```bash
-make KDIR=/lib/modules/$(uname -r)/build module
+sudo make install && sudo modprobe tcp_cubo
 ```
 
-如需按需生成 `dkms.conf` 或通过 DKMS 安装（版本号统一由 [Makefile](Makefile) 中的 `VERSION` 控制）：
+### 临时加载
+
+从源码目录直接加载编译产物。建议用于临时测试。
 
 ```bash
-make dkms.conf
-# 或直接一键生成配置并注册安装 DKMS：
-# sudo make dkms-install
+make module && sudo insmod ./tcp_cubo.ko
 ```
 
-### 2. 加载并启用 `cubo`
+### 启用与验证
 
-`cubo` 使用 Pacing 整形发送速率，建议配合 `fq`（Fair Queue）队列调度器使用：
+模块加载成功后，将 Cubo 设为新建 TCP 连接的默认拥塞控制算法。Cubo 使用 pacing 整形发送速率，建议将默认队列调度器设为 `fq`。
 
 ```bash
-sudo insmod tcp_cubo.ko
-# 或安装后加载：
-# sudo make install && sudo modprobe tcp_cubo
-
 sudo sysctl -w net.core.default_qdisc=fq
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
+sysctl net.ipv4.tcp_congestion_control
 ```
 
-验证当前可用的拥塞控制算法及实时连接遥测（模块通过 `INET_DIAG_BBRINFO` 向 `ss` 暴露估算带宽、`min_rtt` 与实时增益）：
+最后一条应显示 `cubo`。也可以用 `sysctl net.ipv4.tcp_available_congestion_control` 查看可用算法。建立新连接后，用 `ss -tin` 查看算法及模块通过 `INET_DIAG_BBRINFO` 提供的估算带宽、`min_rtt` 和增益。
 
-```bash
-sysctl net.ipv4.tcp_available_congestion_control
-ss -tin
+#### 重启后自动启用
+
+使用 DKMS 或直接安装的 systemd 系统，可以在 `/etc/modules-load.d/tcp_cubo.conf` 中写入一行 `tcp_cubo`，让系统开机加载模块。再将以下设置写入 `/etc/sysctl.d/90-tcp-cubo.conf`。
+
+```ini
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = cubo
 ```
 
-### ⬆️ 如何更新
+重启后用 `sysctl net.ipv4.tcp_congestion_control` 确认默认算法。
 
-如果你是通过 Git 克隆的，在仓库目录拉取当前分支的更新并运行测试。工作区有本地修改时，先保留这些修改。使用源码压缩包安装的用户可以解压新版源码，再进入新版目录执行后续步骤。
+## 更新
 
-```bash
-git pull --ff-only
-make test
-```
+用 Git 克隆的用户可在源码目录执行 `git pull --ff-only`。如果有本地修改，先妥善保存。用源码压缩包安装的用户可解压新版并进入新目录。获取新版源码后，按原安装方式选择下面的小节。
 
-#### 对于手动加载的模块
+### 更新 DKMS 安装
 
-先为当前运行的内核编译新版模块，再切换到 CUBIC，卸载旧模块并加载新版。只有卸载和加载都成功后，才将默认拥塞控制切回 Cubo。
+用 `dkms status` 查看已登记的 `libcubo` 版本，与新版 [Makefile](Makefile) 中的 `VERSION` 比较。若同版本已登记，先运行 `sudo make dkms-uninstall`，再执行下面的步骤。版本号已变化时，直接执行下面的步骤。
 
 ```bash
-make module
+sudo make dkms-install
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
 sudo rmmod tcp_cubo
-sudo insmod ./tcp_cubo.ko
+sudo modprobe tcp_cubo
 sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
-如果之前用的是 `sudo make install`，请在卸载旧模块前用 `sudo make install` 安装新版，并将上面的 `sudo insmod ./tcp_cubo.ko` 换成 `sudo modprobe tcp_cubo`，这样之后也会从系统模块目录加载新版。
-
-#### 对于通过 DKMS 安装的模块
-
-先用 `dkms status` 查看已登记的 `libcubo` 版本。如果它和新版 [Makefile](Makefile) 中的 `VERSION` 相同，先运行 `sudo make dkms-uninstall` 移除同版本的登记，再运行 `sudo make dkms-install`。版本号已变化时，直接运行 `sudo make dkms-install` 安装新版。安装成功后，重启系统，或将上面的手动重载流程中的 `insmod` 换成 `modprobe tcp_cubo`，从切换拥塞控制算法那一步开始执行。
-
-如果 `rmmod` 提示模块仍在使用，已有连接可能仍在使用 Cubo。等这些连接结束后再重试，或在新版已安装到系统模块目录的情况下安排重启。重启后用 `sysctl net.ipv4.tcp_congestion_control` 确认当前默认算法，必要时重新启用 Cubo。
-
-#### 对于开发者
-
-> 运行用户态单元测试与链路仿真（无需内核头文件）
+### 更新直接安装的模块
 
 ```bash
-make test
+sudo make install
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
+sudo rmmod tcp_cubo 
+sudo modprobe tcp_cubo 
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
-> 运行源码检查
+### 更新临时加载的模块
 
 ```bash
-make check
+make module 
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic 
+sudo rmmod tcp_cubo 
+sudo insmod ./tcp_cubo.ko 
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubo
 ```
 
-不要过度迷信这里的检查，这里只是检查逻辑通不通，真实情况还需自行放进服务器里面跑。
+如果更新前模块就未加载，跳过 `rmmod`，直接执行对应小节的加载命令，再启用 Cubo。若 `rmmod` 提示模块仍在使用，等现有 Cubo 连接结束后，从 `rmmod` 那一步重试。也可以在新版已安装到系统模块目录后安排重启，再按[启用与验证](#启用与验证)检查。
+
+## 进阶构建与测试
+
+- 用 `make KDIR=/path/to/kernel/build module` 指定内核构建目录。
+- 用 `make dkms.conf` 单独生成 DKMS 配置。模块版本来自 [Makefile](Makefile)。
+- 用 `make test` 或等价的 `make check` 运行用户态单元测试与链路仿真。这些测试无需内核头文件。实际链路表现需在目标环境验证。
 
 ## 模块可调参数
 
@@ -119,7 +139,7 @@ make check
 | :---------------------- | :------ | :---------------------------------------------------------------------- |
 | `startup_gain`          | `739`   | `FAST_START` 快启动增益（1/256 定点数，`739 ≈ 2.89x`）                  |
 | `probe_gain`            | `320`   | `ACTIVE_PROBE` 持续主动探测增益（1/256 定点数，`320 = 1.25x`）          |
-| `flat_loss_pct`         | `5`     | 延迟平稳时突发丢包的微降比例（默认下降 `5%`，后续平稳立即回升）         |
+| `flat_loss_pct`         | `2`     | 延迟平稳时的试降比例，取值 `1–2`（百分比）                              |
 | `cong_loss_pct`         | `14`    | 延迟明显升高伴随丢包（真实拥塞）时的温和退让比例（默认下降 `14%`）      |
 | `hold_delay_pct`        | `175`   | 智能稳压延迟阈值（占 `min_rtt` 百分比；延迟超阈值且吞吐不涨时暂停加力） |
 | `probe_rtt_interval_ms` | `10000` | `min_rtt` 基线过期周期（毫秒）                                          |
@@ -135,7 +155,7 @@ cubo来自于cubic，我希望cubo可以提供类似cubic的带宽利用率。
 
 遂取更圆滑的cubic之意，称为`cubo`；还有一个巧合，他在西班牙语和葡萄牙语中有正方体的意思。
 
-只不过这东西跟OpenAI那个`tibo`没有半点关系，纯属碰瓷。
+只不过这东西跟OpenAI那个`tibo`没有半点关系，纯属巧合。
 
 ## ⚖️ 授权和许可
 

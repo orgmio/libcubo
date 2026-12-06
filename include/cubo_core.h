@@ -9,8 +9,8 @@
  *      standing queue delay remains healthy, with smart steady-pressure hold
  *      when delay rises without throughput gain;
  *   3. Differentiated loss response:
- *      - Non-queued loss (random wireless/WAN drop or policer): -5% micro-step
- *        with fast recovery back up once loss subsides;
+ *      - Non-queued loss (random wireless/WAN drop or policer): -1% to -2% trial
+ *        with a temporary cooldown if loss persists;
  *      - Queue-backed congestion loss: gentle -14% backoff instead of 30% cut.
  */
 #ifndef CUBO_CORE_H
@@ -63,7 +63,7 @@ enum cubo_flags {
 	CUBO_FLAG_ROUND_START		= 1U << 1,
 	CUBO_FLAG_IDLE_RESTART		= 1U << 2,
 	CUBO_FLAG_EPISODE_CUT		= 1U << 3,
-	CUBO_FLAG_RECOVERING_DIP	= 1U << 4,	/* Recovering from -5% flat-loss dip */
+	CUBO_FLAG_RECOVERING_DIP	= 1U << 4,	/* Measuring a flat-loss rate reduction */
 	CUBO_FLAG_REF_RTT_ARMED		= 1U << 5,
 	CUBO_FLAG_REF_RTT_DRAINED	= 1U << 6,
 	CUBO_FLAG_REF_RTT_ABORTED	= 1U << 7,
@@ -95,7 +95,7 @@ struct cubo_state {
 	union {
 		cubo_u32 fast_base_bw;	/* FAST_START growth baseline (64 B/s) */
 		cubo_u32 probe_delivered;	/* Delivery watermark at probe start */
-		cubo_u32 pre_dip_rate;	/* Rate before -5% flat-loss dip (64 B/s) */
+		cubo_u32 pre_dip_rate;	/* Rate before a flat-loss trial (64 B/s) */
 	};
 
 	cubo_u32 min_rtt_us;		/* Propagation baseline RTT (us) */
@@ -112,9 +112,13 @@ struct cubo_state {
 	cubo_u32 saved_cwnd;		/* Saved cwnd across recovery / REF_RTT */
 	union {
 		cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
+		cubo_u32 flat_loss_until_ms;	/* Deadline during flat-loss cooldown */
 		cubo_u32 probe_done_ms;		/* Probe deadline or next eligible start */
 	};
-	cubo_u32 safe_rate;		/* Pacing rate before an active probe (64 B/s) */
+	union {
+		cubo_u32 safe_rate;	/* Pacing rate before an active probe (64 B/s) */
+		cubo_u32 flat_loss_baseline; /* Pre-trial loss fraction in basis points */
+	};
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
 	cubo_u16 round_losses;		/* Packets lost in current round */
@@ -124,7 +128,7 @@ struct cubo_state {
 	cubo_u8  ca_state_prev;		/* Previous enum cubo_ca_state */
 	cubo_u8  clean_rounds;		/* Consecutive low-loss rounds */
 	cubo_u8  stall_rounds;		/* Rounds without BW growth / shrunk BW */
-	cubo_u8  loss_streak;		/* Consecutive rounds with flat policer loss */
+	cubo_u8  flat_loss_state;	/* enum cubo_flat_loss_state in cubo_core.c */
 	cubo_u8  probe_rounds;		/* Rounds spent in ACTIVE_PROBE */
 };
 
@@ -132,7 +136,7 @@ struct cubo_state {
 struct cubo_params {
 	cubo_u32 startup_gain;		/* Fast-start gain in 1/256 units (default 739) */
 	cubo_u32 probe_gain;		/* Active probe gain in 1/256 units (default 320) */
-	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 5%) */
+	cubo_u32 flat_loss_pct;		/* Non-queued loss drop % (default 2%) */
 	cubo_u32 cong_loss_pct;		/* Queued congestion loss drop % (default 14%) */
 	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 175%) */
 	cubo_u32 probe_rtt_interval_ms;	/* min_rtt expiration interval (ms) */
@@ -174,7 +178,7 @@ static inline void cubo_params_init_defaults(struct cubo_params *p)
 {
 	p->startup_gain = CUBO_FAST_GAIN;
 	p->probe_gain = CUBO_PROBE_GAIN;
-	p->flat_loss_pct = 5U;
+	p->flat_loss_pct = 2U;
 	p->cong_loss_pct = 12U;
 	p->hold_delay_pct = CUBO_DEFAULT_HOLD_DELAY_PCT;
 	p->probe_rtt_interval_ms = CUBO_REF_RTT_INTERVAL_MS;
