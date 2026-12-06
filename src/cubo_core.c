@@ -290,8 +290,6 @@ cubo_u32 cubo_core_cwnd_gain_q8(const struct cubo_state *c,
 
 #define CUBO_PROBE_STEP_SHIFT 12U
 #define CUBO_PROBE_STEP_MASK (7U << CUBO_PROBE_STEP_SHIFT)
-#define CUBO_PROBE_INITIAL_STEP 3U
-#define CUBO_PROBE_BACKOFF_STEP 2U
 
 static void cubo_set_probe_step(struct cubo_state *c, cubo_u32 step)
 {
@@ -305,6 +303,7 @@ static void cubo_cancel_probe(struct cubo_state *c)
 		c->target_rate = c->safe_rate;
 		c->flags &= ~(cubo_u16)(CUBO_FLAG_PROBE_ACTIVE | CUBO_FLAG_HOLD_PROBE);
 		c->probe_done_ms = 0U;
+		cubo_set_probe_step(c, 0U);
 	}
 }
 
@@ -314,6 +313,7 @@ enum cubo_flat_loss_state {
 	CUBO_FLAT_LOSS_MEASURE,
 	CUBO_FLAT_LOSS_COOLDOWN,
 	CUBO_FLAT_LOSS_PLATEAU,
+	CUBO_FLAT_LOSS_REPROBE,
 };
 
 #define CUBO_FLAT_LOSS_COOLDOWN_MS 1000U
@@ -325,6 +325,7 @@ static void cubo_clear_flat_loss_trial(struct cubo_state *c)
 		c->probe_done_ms = 0U;
 	c->flat_loss_state = CUBO_FLAT_LOSS_IDLE;
 	c->plateau_rounds = 0U;
+	c->plateau_backoff = 0U;
 	c->flags &= ~(cubo_u16)CUBO_FLAG_RECOVERING_DIP;
 }
 
@@ -366,6 +367,60 @@ static void cubo_finish_flat_loss_round(struct cubo_state *c,
 	}
 }
 
+static cubo_u32 cubo_plateau_pacing_rate(const struct cubo_state *c,
+					 cubo_u32 pct)
+{
+	return (cubo_u32)cubo_min((cubo_u64)U32_MAX,
+		cubo_div_u64_u32((cubo_u64)c->plateau_rate * pct, 100U));
+}
+
+static void cubo_hold_plateau(struct cubo_state *c, cubo_u32 now_ms)
+{
+	c->target_rate = cubo_plateau_pacing_rate(c, 101U);
+	c->flat_loss_state = CUBO_FLAT_LOSS_PLATEAU;
+	c->flat_loss_until_ms = now_ms +
+		(CUBO_PLATEAU_HOLD_MS << c->plateau_backoff);
+}
+
+static void cubo_recheck_plateau(struct cubo_state *c,
+				 const struct cubo_ack_in *in)
+{
+	cubo_u32 rate = c->round_bw_hi;
+	cubo_u32 now_ms = cubo_now_ms(in->now_us);
+	bool expired = (cubo_s32)(now_ms - c->flat_loss_until_ms) >= 0;
+
+	if (in->ca_state == CUBO_CA_CWR || in->rs_rtt_us <= 0)
+		return;
+	if (!in->is_app_limited && rate > 0U &&
+	    (cubo_u64)rate * 100U < (cubo_u64)c->plateau_rate * 97U) {
+		c->target_rate = cubo_plateau_pacing_rate(c, 101U);
+		cubo_clear_flat_loss_trial(c);
+		return;
+	}
+
+	/* Even the 1% headroom can reveal that a hard policer has opened up. */
+	if (!in->is_app_limited && c->round_losses == 0U &&
+	    (cubo_u64)rate * 200U >= (cubo_u64)c->plateau_rate * 201U) {
+		c->target_rate = rate;
+		cubo_clear_flat_loss_trial(c);
+		c->flags &= ~(cubo_u16)CUBO_FLAG_HAS_FLAT_LOSS;
+		cubo_set_probe_step(c, 0U);
+		return;
+	}
+
+	if (c->flat_loss_state == CUBO_FLAT_LOSS_REPROBE) {
+		if (expired || c->round_losses > 0U || in->is_app_limited) {
+			if (!in->is_app_limited && c->plateau_backoff < 3U)
+				c->plateau_backoff++;
+			cubo_hold_plateau(c, now_ms);
+		}
+	} else if (expired && !in->is_app_limited && in->ca_state != CUBO_CA_LOSS) {
+		c->target_rate = cubo_plateau_pacing_rate(c, 103U);
+		c->flat_loss_state = CUBO_FLAT_LOSS_REPROBE;
+		c->flat_loss_until_ms = now_ms + 2U * cubo_max(in->srtt_us / 1000U, 1U);
+	}
+}
+
 static void cubo_check_delivery_plateau(struct cubo_state *c,
 				       const struct cubo_params *params,
 				       const struct cubo_ack_in *in)
@@ -376,11 +431,8 @@ static void cubo_check_delivery_plateau(struct cubo_state *c,
 	cubo_u32 rate = c->round_bw_hi;
 	cubo_u64 pacing = in->current_pacing_rate >> CUBO_BW_SHIFT;
 
-	if (c->flat_loss_state == CUBO_FLAT_LOSS_PLATEAU) {
-		/* Fresh deliveries below the held rate invalidate the estimate. */
-		if (rate > 0U && (cubo_u64)rate * 100U <
-		    (cubo_u64)c->target_rate * 96U)
-			cubo_clear_flat_loss_trial(c);
+	if (c->flat_loss_state >= CUBO_FLAT_LOSS_PLATEAU) {
+		cubo_recheck_plateau(c, in);
 		return;
 	}
 
@@ -415,10 +467,8 @@ static void cubo_check_delivery_plateau(struct cubo_state *c,
 
 	rate = cubo_max(rate, c->plateau_rate);
 	cubo_clear_flat_loss_trial(c);
-	c->target_rate = (cubo_u32)cubo_min((cubo_u64)U32_MAX,
-		cubo_div_u64_u32((cubo_u64)rate * 101U, 100U));
-	c->flat_loss_state = CUBO_FLAT_LOSS_PLATEAU;
-	c->flat_loss_until_ms = cubo_now_ms(in->now_us) + CUBO_PLATEAU_HOLD_MS;
+	c->plateau_rate = rate;
+	cubo_hold_plateau(c, cubo_now_ms(in->now_us));
 }
 
 static void cubo_enter_active_probe(struct cubo_state *c, cubo_u32 init_rate)
@@ -493,7 +543,7 @@ static bool cubo_update_measurements(struct cubo_state *c,
 			bool had_heavy_loss = c->round_losses >= 2U &&
 				((cubo_u32)c->round_losses * 100U >=
 				 (cubo_u32)cubo_max(c->round_delivered, (cubo_u16)1U) * 3U);
-			if (c->probe_rounds < 250U)
+			if (c->probe_rounds < 3U)
 				c->probe_rounds++;
 
 			cubo_check_delivery_plateau(c, params, in);
@@ -533,7 +583,7 @@ static bool cubo_update_measurements(struct cubo_state *c,
 							&c->max_bw, c->round_cnt,
 							c->round_bw_hi);
 						cubo_cancel_probe(c);
-						cubo_set_probe_step(c, CUBO_PROBE_BACKOFF_STEP);
+						cubo_set_probe_step(c, 0U);
 						c->target_rate = cur_bw;
 						cubo_clear_flat_loss_trial(c);
 						c->clean_rounds = 0U;
@@ -601,7 +651,7 @@ static bool cubo_update_measurements(struct cubo_state *c,
 		cur_bw = cubo_minmax_reset(&c->max_bw, c->round_cnt,
 					   (cubo_u32)bw_sample);
 		cubo_cancel_probe(c);
-		cubo_set_probe_step(c, CUBO_PROBE_BACKOFF_STEP);
+		cubo_set_probe_step(c, 0U);
 		c->target_rate = cur_bw;
 		cubo_clear_flat_loss_trial(c);
 		c->clean_rounds = 0U;
@@ -841,7 +891,7 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 				     const struct cubo_ack_in *in,
 				     bool feedback_ok, bool hold_probe)
 {
-	static const cubo_u8 steps[] = { 6U, 12U, 24U, 48U, 56U, 64U };
+	static const cubo_u8 steps[] = { 2U, 4U, 8U };
 	cubo_u32 step = (c->flags & CUBO_PROBE_STEP_MASK) >> CUBO_PROBE_STEP_SHIFT;
 	cubo_u32 now_ms = cubo_now_ms(in->now_us);
 	cubo_u32 rtt_ms = cubo_max(in->srtt_us / 1000U, 1U);
@@ -857,7 +907,9 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 							  (cubo_u32)in->rs_interval_us);
 			cubo_u32 validated = (cubo_u32)cubo_min(sample, (cubo_u64)c->target_rate);
 
-			if (validated > (cubo_u64)c->safe_rate + (c->safe_rate >> 8)) {
+			if (validated > c->safe_rate &&
+			    (validated - c->safe_rate) * 2ULL >=
+			    c->target_rate - c->safe_rate) {
 				cubo_cancel_probe(c);
 				c->target_rate = validated;
 				if (hold_probe)
@@ -871,7 +923,6 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 
 		if (expired || !feedback_ok || in->is_app_limited) {
 			cubo_cancel_probe(c);
-			cubo_set_probe_step(c, step > 0U ? step - 1U : 0U);
 			c->probe_done_ms = now_ms + (hold_probe ? 8U : 1U) * rtt_ms;
 		}
 		return;
@@ -879,11 +930,12 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 
 	if (feedback_ok && !in->is_app_limited && in->rs_rtt_us > 0 &&
 	    (c->probe_done_ms == 0U || expired)) {
-		cubo_u32 gain = cubo_min(hold_probe ? 8U : (cubo_u32)steps[step],
-				       cubo_max(params->probe_gain, CUBO_GAIN_UNIT + 1U) -
-				       CUBO_GAIN_UNIT);
+		cubo_u32 gain = cubo_min(hold_probe ? 2U : (cubo_u32)steps[step],
+				       ((cubo_max(params->probe_gain, CUBO_GAIN_UNIT + 1U) -
+					 CUBO_GAIN_UNIT) * 100ULL + 255U) >> CUBO_GAIN_SHIFT);
 		cubo_u64 candidate = c->target_rate +
-			cubo_max(((cubo_u64)c->target_rate * gain) >> CUBO_GAIN_SHIFT, 1ULL);
+			cubo_max(cubo_div_u64_u32((cubo_u64)c->target_rate * gain, 100U),
+				 1ULL);
 
 		if (in->max_pacing_rate > 0U)
 			candidate = cubo_min(candidate, in->max_pacing_rate >> CUBO_BW_SHIFT);
@@ -892,7 +944,7 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 			return;
 
 		/*
-		 * A probe is capped at 25% excess for at most two RTTs.
+		 * Keep each probe in flight for at most two RTTs.
 		 * Samples must start at or after the delivery watermark.
 		 */
 		c->safe_rate = c->target_rate;
@@ -936,13 +988,13 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 				cubo_div_u64_u32((cubo_u64)anchor * keep, 100U));
 			cubo_clear_flat_loss_trial(c);
 			c->flags |= CUBO_FLAG_EPISODE_CUT;
-			cubo_set_probe_step(c, CUBO_PROBE_BACKOFF_STEP);
+			cubo_set_probe_step(c, 0U);
 		}
 		return;
 	}
 
 	if ((c->flags & CUBO_FLAG_RECOVERING_DIP) ||
-	    c->flat_loss_state == CUBO_FLAT_LOSS_PLATEAU)
+	    c->flat_loss_state >= CUBO_FLAT_LOSS_PLATEAU)
 		return;
 
 	/* Pause probing while the link is shrinking or TCP is recovering. */
@@ -1044,15 +1096,6 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 			    (delay_flat && (c->flags & CUBO_FLAG_HAS_FLAT_LOSS))) {
 				/* Policer-friendly micro-probe (~+2.3% per RTT) */
 				gain_delta = 6U;
-			} else if (delay_flat && c->clean_rounds >= 3U &&
-				   (cubo_u64)c->round_bw_hi >= (((cubo_u64)cur_bw * 251ULL) >> 8) &&
-				   (cubo_u64)c->target_rate <= (((cubo_u64)cur_bw * 287ULL) >> 8)) {
-				/*
-				 * Newly opened capacity acceleration: if pipe is completely
-				 * unqueued and keeps absorbing higher rates cleanly, double
-				 * probing slope so mid-connection bandwidth jumps saturate fast.
-				 */
-				gain_delta <<= 1;
 			}
 
 			num = ((cubo_u64)c->target_rate * (cubo_u64)gain_delta *
@@ -1230,7 +1273,7 @@ void cubo_core_init(struct cubo_state *c, cubo_u64 now_us, cubo_u32 srtt_us,
 	cubo_u32 rtt = srtt_us > 0 ? srtt_us : (cubo_u32)USEC_PER_MSEC;
 
 	cubo_memset(c, 0, sizeof(*c));
-	cubo_set_probe_step(c, CUBO_PROBE_INITIAL_STEP);
+	cubo_set_probe_step(c, 0U);
 	c->phase = CUBO_PHASE_FAST_START;
 	c->min_rtt_stamp_ms = cubo_now_ms(now_us);
 	if (srtt_us > 0) {
@@ -1260,7 +1303,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	if (c->flat_loss_state != CUBO_FLAT_LOSS_IDLE &&
 	    in->ca_state != CUBO_CA_CWR &&
 	    (cubo_is_ack_queued(c, in) ||
-	     (c->flat_loss_state >= CUBO_FLAT_LOSS_COOLDOWN &&
+	     (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN &&
 	      (cubo_s32)(now_ms - c->flat_loss_until_ms) >= 0)))
 		cubo_clear_flat_loss_trial(c);
 
@@ -1445,7 +1488,7 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 	    (!delay_flat && c->flat_loss_state != CUBO_FLAT_LOSS_IDLE)) {
 		cubo_u32 cur_rate = c->target_rate > 0U ? c->target_rate : max_bw;
 
-		cubo_set_probe_step(c, CUBO_PROBE_BACKOFF_STEP);
+		cubo_set_probe_step(c, 0U);
 
 		if (delay_flat && c->phase == CUBO_PHASE_ACTIVE_PROBE) {
 			c->pre_dip_rate = cur_rate;

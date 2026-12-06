@@ -408,7 +408,7 @@ static void test_probe_feedback_and_cwr(void)
 	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
 	ASSERT_TRUE(c.safe_rate == 200000U);
 	candidate = c.target_rate;
-	ASSERT_TRUE(candidate > c.safe_rate);
+	ASSERT_TRUE(candidate == 204000U);
 
 	/* A high delivery sample from before the probe cannot validate it. */
 	in.now_us += 1000ULL;
@@ -425,11 +425,27 @@ static void test_probe_feedback_and_cwr(void)
 	cubo_core_on_ack(&c, &params, &in, &out);
 	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
 	validated = c.target_rate;
-	ASSERT_TRUE(validated == 206000U);
+	ASSERT_TRUE(validated == 204000U);
 
 	in.now_us += 1000ULL;
 	cubo_core_on_ack(&c, &params, &in, &out);
 	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+
+	ASSERT_TRUE(c.target_rate == validated * 104U / 100U);
+
+	in.now_us += 10000ULL;
+	in.prior_delivered = in.delivered;
+	in.rs_delivered = 106U;
+	in.delivered += in.rs_delivered;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+	validated = c.target_rate;
+	ASSERT_TRUE(validated == 212000U);
+
+	in.now_us += 1000ULL;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+	ASSERT_TRUE(c.target_rate == validated * 108U / 100U);
 
 	in.ca_state = CUBO_CA_CWR;
 	cubo_core_on_state_change(&c, in.ca_state, in.cwnd);
@@ -1261,6 +1277,7 @@ static void test_bbr_v1_probe_bw_policer(void)
 	cubo_u32 round;
 	cubo_u32 cubo_low = 0U, bbr_low = 0U;
 	cubo_u32 cubo_lost = 0U, bbr_lost = 0U;
+	cubo_u8 max_backoff = 0U;
 	double cubo_total = 0.0, bbr_total = 0.0;
 
 	sim_flow_init(&cubo, &link);
@@ -1285,6 +1302,7 @@ static void test_bbr_v1_probe_bw_policer(void)
 		cubo_total += cubo_rate;
 		bbr_total += bbr_rate;
 		cubo_lost += lost;
+		max_backoff = cubo_max(max_backoff, (cubo_u8)cubo.ca.plateau_backoff);
 		bbr_lost += bbr.lost;
 		cubo_low += cubo_rate < (double)link.bw_bps * 0.90;
 		bbr_low += bbr_rate < (double)link.bw_bps * 0.90;
@@ -1293,7 +1311,8 @@ static void test_bbr_v1_probe_bw_policer(void)
 	ASSERT_TRUE(bbr_low == sample_rounds / cycle_rounds);
 	ASSERT_TRUE(bbr_lost == 1000U);
 	ASSERT_TRUE(cubo_low == 0U);
-	ASSERT_TRUE(cubo_lost <= 640U);
+	ASSERT_TRUE(cubo_lost <= 320U);
+	ASSERT_TRUE(max_backoff >= 2U);
 	ASSERT_TRUE(cubo_total / sample_rounds >= (double)link.bw_bps * 0.95);
 	printf("[PASS] test_bbr_v1_probe_bw_policer "
 	       "(avg Mbps: Cubo %.2f, BBRv1 model %.2f; "
@@ -1310,7 +1329,8 @@ static void test_bbr_v1_probe_bw_policer(void)
 		if (rate >= (double)link.bw_bps * 0.90)
 			break;
 	}
-	ASSERT_TRUE(round <= 60U);
+	ASSERT_TRUE(round <= 20U);
+	ASSERT_TRUE(cubo.ca.plateau_backoff == 0U);
 	printf("[PASS] plateau re-probe reached 90%% of 200 Mbps in %u RTTs\n", round);
 }
 

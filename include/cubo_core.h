@@ -134,7 +134,8 @@ struct cubo_state {
 	cubo_u8  stall_rounds;		/* Rounds without BW growth / shrunk BW */
 	cubo_u8  flat_loss_state : 3;	/* enum cubo_flat_loss_state in cubo_core.c */
 	cubo_u8  plateau_rounds : 5;	/* Consecutive matching lossy rounds */
-	cubo_u8  probe_rounds;		/* Rounds spent in ACTIVE_PROBE */
+	cubo_u8  probe_rounds : 2;	/* Rounds spent in ACTIVE_PROBE, up to 3 */
+	cubo_u8  plateau_backoff : 2;	/* Consecutive failed plateau re-probes */
 };
 
 /* Tunable parameters (populated from kernel module_param or defaults) */
