@@ -34,6 +34,8 @@
 #define CUBO_REF_RTT_GAIN	192U	/* 0.75x lightweight min_rtt refresh */
 
 /* Default algorithm thresholds */
+#define CUBO_DEFAULT_PLATEAU_ROUNDS	3U
+#define CUBO_MAX_PLATEAU_ROUNDS		31U
 #define CUBO_BW_WIN_ROUNDS		8U
 #define CUBO_FAST_FLAT_ROUNDS		2U
 #define CUBO_REF_RTT_INTERVAL_MS	10000U
@@ -96,6 +98,7 @@ struct cubo_state {
 		cubo_u32 fast_base_bw;	/* FAST_START growth baseline (64 B/s) */
 		cubo_u32 probe_delivered;	/* Delivery watermark at probe start */
 		cubo_u32 pre_dip_rate;	/* Rate before a flat-loss trial (64 B/s) */
+		cubo_u32 plateau_pacing_rate; /* First pacing rate in a plateau run */
 	};
 
 	cubo_u32 min_rtt_us;		/* Propagation baseline RTT (us) */
@@ -112,12 +115,13 @@ struct cubo_state {
 	cubo_u32 saved_cwnd;		/* Saved cwnd across recovery / REF_RTT */
 	union {
 		cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
-		cubo_u32 flat_loss_until_ms;	/* Deadline during flat-loss cooldown */
+		cubo_u32 flat_loss_until_ms;	/* Deadline during cooldown or plateau hold */
 		cubo_u32 probe_done_ms;		/* Probe deadline or next eligible start */
 	};
 	union {
 		cubo_u32 safe_rate;	/* Pacing rate before an active probe (64 B/s) */
 		cubo_u32 flat_loss_baseline; /* Pre-trial loss fraction in basis points */
+		cubo_u32 plateau_rate;	/* First delivery rate in a plateau run */
 	};
 
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
@@ -128,7 +132,8 @@ struct cubo_state {
 	cubo_u8  ca_state_prev;		/* Previous enum cubo_ca_state */
 	cubo_u8  clean_rounds;		/* Consecutive low-loss rounds */
 	cubo_u8  stall_rounds;		/* Rounds without BW growth / shrunk BW */
-	cubo_u8  flat_loss_state;	/* enum cubo_flat_loss_state in cubo_core.c */
+	cubo_u8  flat_loss_state : 3;	/* enum cubo_flat_loss_state in cubo_core.c */
+	cubo_u8  plateau_rounds : 5;	/* Consecutive matching lossy rounds */
 	cubo_u8  probe_rounds;		/* Rounds spent in ACTIVE_PROBE */
 };
 
@@ -141,6 +146,7 @@ struct cubo_params {
 	cubo_u32 hold_delay_pct;	/* Smart steady-hold RTT threshold % (default 175%) */
 	cubo_u32 probe_rtt_interval_ms;	/* min_rtt expiration interval (ms) */
 	cubo_u32 probe_rtt_duration_ms;	/* REF_RTT dwell duration (ms) */
+	cubo_u32 plateau_rounds;	/* Matching lossy rounds before holding */
 };
 
 /* Input snapshot from TCP stack on each ACK event */
@@ -178,6 +184,7 @@ static inline void cubo_params_init_defaults(struct cubo_params *p)
 {
 	p->startup_gain = CUBO_FAST_GAIN;
 	p->probe_gain = CUBO_PROBE_GAIN;
+	p->plateau_rounds = CUBO_DEFAULT_PLATEAU_ROUNDS;
 	p->flat_loss_pct = 2U;
 	p->cong_loss_pct = 12U;
 	p->hold_delay_pct = CUBO_DEFAULT_HOLD_DELAY_PCT;

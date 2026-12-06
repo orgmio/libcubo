@@ -1248,7 +1248,7 @@ static void test_bbr_v1_probe_bw_policer(void)
 	 */
 	static const cubo_u32 gain_pct[] = { 125U, 75U, 100U, 100U,
 					     100U, 100U, 100U, 100U };
-	const struct sim_link link = {
+	struct sim_link link = {
 		.bw_bps = 12500000ULL,
 		.prop_rtt_us = 40000U,
 		.buffer_pkts = 0U,
@@ -1293,6 +1293,7 @@ static void test_bbr_v1_probe_bw_policer(void)
 	ASSERT_TRUE(bbr_low == sample_rounds / cycle_rounds);
 	ASSERT_TRUE(bbr_lost == 1000U);
 	ASSERT_TRUE(cubo_low == 0U);
+	ASSERT_TRUE(cubo_lost <= 640U);
 	ASSERT_TRUE(cubo_total / sample_rounds >= (double)link.bw_bps * 0.95);
 	printf("[PASS] test_bbr_v1_probe_bw_policer "
 	       "(avg Mbps: Cubo %.2f, BBRv1 model %.2f; "
@@ -1300,6 +1301,17 @@ static void test_bbr_v1_probe_bw_policer(void)
 	       cubo_total * 8.0 / (1e6 * sample_rounds),
 	       bbr_total * 8.0 / (1e6 * sample_rounds),
 	       cubo_low, bbr_low, cubo_lost, bbr_lost);
+
+	/* The plateau hold must expire and discover newly available capacity. */
+	link.bw_bps *= 2U;
+	for (round = 1U; round <= 60U; round++) {
+		double rate = sim_step_round(&cubo, &link, round, NULL, NULL);
+
+		if (rate >= (double)link.bw_bps * 0.90)
+			break;
+	}
+	ASSERT_TRUE(round <= 60U);
+	printf("[PASS] plateau re-probe reached 90%% of 200 Mbps in %u RTTs\n", round);
 }
 
 int main(void)

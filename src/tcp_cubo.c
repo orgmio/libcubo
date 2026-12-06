@@ -67,6 +67,11 @@ module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
 		 "Continuous active probing gain in 1/256 units (default 320 = 1.25x)");
 
+static uint param_plateau_rounds __read_mostly = CUBO_DEFAULT_PLATEAU_ROUNDS;
+module_param_named(plateau_rounds, param_plateau_rounds, uint, 0644);
+MODULE_PARM_DESC(plateau_rounds,
+		 "Matching lossy rounds before plateau hold (2-31, default 3)");
+
 static uint param_flat_loss_pct __read_mostly = 2U;
 module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);
 MODULE_PARM_DESC(flat_loss_pct,
@@ -96,6 +101,8 @@ static void cubo_load_params(struct cubo_params *p)
 {
 	p->startup_gain = clamp_t(u32, READ_ONCE(param_startup_gain), 256U, 2048U);
 	p->probe_gain = clamp_t(u32, READ_ONCE(param_probe_gain), 257U, 1024U);
+	p->plateau_rounds = clamp_t(u32, READ_ONCE(param_plateau_rounds),
+				    2U, CUBO_MAX_PLATEAU_ROUNDS);
 	p->flat_loss_pct = clamp_t(u32, READ_ONCE(param_flat_loss_pct), 1U, 2U);
 	p->cong_loss_pct = clamp_t(u32, READ_ONCE(param_cong_loss_pct), 5U, 70U);
 	p->hold_delay_pct = min_t(u32, READ_ONCE(param_hold_delay_pct), 10000U);
