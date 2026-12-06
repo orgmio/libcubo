@@ -1414,6 +1414,11 @@ static void test_low_rtt_policer(void)
 		cubo_u32 dropped;
 		double delivery = sim_step_round(&flow, &link, round, &dropped, NULL);
 
+		if (round <= 3U) {
+			ASSERT_TRUE(flow.cwnd < 200U);
+			ASSERT_TRUE(flow.pacing_rate == link.bw_bps);
+			ASSERT_TRUE(!(flow.ca.flags & CUBO_FLAG_PROBE_ACTIVE));
+		}
 		lost += dropped;
 		total += delivery;
 	}

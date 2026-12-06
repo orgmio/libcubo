@@ -136,6 +136,8 @@ struct cubo_state {
 	cubo_u8  plateau_rounds : 5;	/* Consecutive matching lossy rounds */
 	cubo_u8  probe_rounds : 2;	/* Rounds spent in ACTIVE_PROBE, up to 3 */
 	cubo_u8  plateau_backoff : 2;	/* Consecutive failed plateau re-probes */
+	cubo_u8  short_loss_backoff : 2;	/* Backoff before short-RTT loss re-probes */
+	cubo_u8  short_loss_clean : 2;	/* Round progress during short-RTT loss hold */
 };
 
 /* Tunable parameters (populated from kernel module_param or defaults) */

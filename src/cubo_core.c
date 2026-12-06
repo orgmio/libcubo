@@ -314,12 +314,13 @@ enum cubo_flat_loss_state {
 	CUBO_FLAT_LOSS_COOLDOWN,
 	CUBO_FLAT_LOSS_PLATEAU,
 	CUBO_FLAT_LOSS_REPROBE,
+	CUBO_FLAT_LOSS_SHORT_HOLD,
 };
 
 #define CUBO_FLAT_LOSS_COOLDOWN_MS 1000U
 #define CUBO_PLATEAU_HOLD_MS 1000U
 #define CUBO_SHORT_RTT_US 2000U
-#define CUBO_SHORT_RTT_LOSS_CAP_PCT 106U
+#define CUBO_SHORT_RTT_LOSS_CAP_PCT 103U
 
 static void cubo_clear_flat_loss_trial(struct cubo_state *c)
 {
@@ -328,6 +329,8 @@ static void cubo_clear_flat_loss_trial(struct cubo_state *c)
 	c->flat_loss_state = CUBO_FLAT_LOSS_IDLE;
 	c->plateau_rounds = 0U;
 	c->plateau_backoff = 0U;
+	c->short_loss_backoff = 0U;
+	c->short_loss_clean = 0U;
 	c->flags &= ~(cubo_u16)CUBO_FLAG_RECOVERING_DIP;
 }
 
@@ -428,6 +431,49 @@ static bool cubo_is_short_rtt(const struct cubo_state *c)
 	return c->min_rtt_us > 0U && c->min_rtt_us <= CUBO_SHORT_RTT_US;
 }
 
+static void cubo_start_short_loss_hold(struct cubo_state *c,
+				       const struct cubo_ack_in *in, cubo_u32 bw)
+{
+	cubo_u32 rtt_ms = cubo_max(c->min_rtt_us / 1000U, 1U);
+
+	cubo_cancel_probe(c);
+	c->target_rate = c->target_rate > 0U ? cubo_min(c->target_rate, bw) : bw;
+	c->flat_loss_state = CUBO_FLAT_LOSS_SHORT_HOLD;
+	c->plateau_rounds = 0U;
+	c->short_loss_clean = 0U;
+	c->clean_rounds = 0U;
+	c->flags &= ~(cubo_u16)CUBO_FLAG_RECOVERING_DIP;
+	c->flat_loss_until_ms = cubo_now_ms(in->now_us) +
+		((2U * rtt_ms) << c->short_loss_backoff);
+	if (c->short_loss_backoff < 3U)
+		c->short_loss_backoff++;
+	cubo_set_probe_step(c, 0U);
+}
+
+static void cubo_finish_short_loss_round(struct cubo_state *c,
+					const struct cubo_ack_in *in)
+{
+	/* Let the rate follow a shrinking pipe even during the hold. */
+	if (c->round_losses > 0U && c->round_bw_hi > 0U)
+		c->target_rate = cubo_min(c->target_rate,
+					cubo_minmax_get(&c->max_bw));
+
+	/* Skip the partial round that triggered the hold. */
+	if (c->short_loss_clean == 0U || c->round_losses > 0U ||
+	    c->round_delivered == 0U || in->is_app_limited) {
+		c->short_loss_clean = 1U;
+		return;
+	}
+	if (c->short_loss_clean < 3U)
+		c->short_loss_clean++;
+	if (c->short_loss_clean == 3U && in->ca_state < CUBO_CA_CWR &&
+	    (cubo_s32)(cubo_now_ms(in->now_us) - c->flat_loss_until_ms) >= 0) {
+		c->flat_loss_state = CUBO_FLAT_LOSS_IDLE;
+		c->probe_done_ms = 0U;
+		c->flags &= ~(cubo_u16)CUBO_FLAG_HAS_FLAT_LOSS;
+	}
+}
+
 static void cubo_check_delivery_plateau(struct cubo_state *c,
 				       const struct cubo_params *params,
 				       const struct cubo_ack_in *in)
@@ -438,6 +484,10 @@ static void cubo_check_delivery_plateau(struct cubo_state *c,
 	cubo_u32 rate = c->round_bw_hi;
 	cubo_u64 pacing = in->current_pacing_rate >> CUBO_BW_SHIFT;
 
+	if (c->flat_loss_state == CUBO_FLAT_LOSS_SHORT_HOLD) {
+		cubo_finish_short_loss_round(c, in);
+		return;
+	}
 	if (c->flat_loss_state >= CUBO_FLAT_LOSS_PLATEAU) {
 		cubo_recheck_plateau(c, in);
 		return;
@@ -453,7 +503,7 @@ static void cubo_check_delivery_plateau(struct cubo_state *c,
 	    in->ca_state == CUBO_CA_CWR || in->ca_state == CUBO_CA_LOSS ||
 	    in->rs_rtt_us <= 0 || cubo_is_ack_queued(c, in) ||
 	    c->round_losses == 0U || rate == 0U ||
-	    pacing * 100U < (cubo_u64)rate * 103U) {
+	    pacing < cubo_div_u64_u32((cubo_u64)rate * 103U, 100U)) {
 		c->plateau_rounds = 0U;
 		return;
 	}
@@ -924,6 +974,7 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 			    c->target_rate - c->safe_rate) {
 				cubo_cancel_probe(c);
 				c->target_rate = validated;
+				c->short_loss_backoff = 0U;
 				if (hold_probe)
 					c->probe_done_ms = now_ms + 2U * rtt_ms;
 				else
@@ -1012,9 +1063,29 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 		return;
 	}
 
+	if (cubo_is_short_rtt(c) && in->srtt_us <= CUBO_SHORT_RTT_US &&
+	    cur_bw > 0U && c->flat_loss_state < CUBO_FLAT_LOSS_PLATEAU &&
+	    (in->rs_losses > 0 || in->ca_state == CUBO_CA_RECOVERY) &&
+	    !cubo_is_ack_queued(c, in)) {
+		cubo_start_short_loss_hold(c, in, cur_bw);
+		return;
+	}
+
 	if ((c->flags & CUBO_FLAG_RECOVERING_DIP) ||
 	    c->flat_loss_state >= CUBO_FLAT_LOSS_PLATEAU)
 		return;
+
+	/* On short paths, drain outstanding traffic before probing again. */
+	if (in->ca_state == CUBO_CA_RECOVERY && cubo_is_short_rtt(c)) {
+		cubo_cancel_probe(c);
+		if (cur_bw > 0U) {
+			cubo_u32 cap = (cubo_u32)cubo_min((cubo_u64)U32_MAX,
+				cubo_div_u64_u32((cubo_u64)cur_bw * 101U, 100U));
+
+			c->target_rate = cubo_min(c->target_rate, cap);
+		}
+		return;
+	}
 
 	/* Pause probing while the link is shrinking or TCP is recovering. */
 	if (c->stall_rounds > 0U || in->ca_state >= CUBO_CA_RECOVERY)
@@ -1088,8 +1159,7 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 		(params->probe_gain - CUBO_GAIN_UNIT) : 16U;
 	flight_ref = cubo_max(cubo_max(in->cwnd, bdp), 4U);
 	short_rtt_loss = delay_flat && cubo_is_short_rtt(c) &&
-		c->plateau_rounds >= 2U &&
-		(c->flags & CUBO_FLAG_HAS_FLAT_LOSS) &&
+		((c->flags & CUBO_FLAG_HAS_FLAT_LOSS) || in->rs_losses > 0) &&
 		!(c->flags & CUBO_FLAG_CONTESTING);
 
 	if ((c->flags & CUBO_FLAG_CONTESTING) && !delay_flat) {
@@ -1370,6 +1440,9 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 				cubo_u32 cap = cubo_max(bdp, CUBO_MIN_CWND);
 				target = cubo_min(target, cap);
 				cwnd = cubo_min(cwnd, cap);
+			} else if (cubo_is_short_rtt(c)) {
+				/* Give retransmissions one BDP of flight plus burst room. */
+				target = cubo_min(target, bdp + cubo_max(bdp >> 3, 4U));
 			} else if (!queued_or_shrunk) {
 				cubo_u32 probe_cwnd = cubo_compute_target_cwnd(c, in);
 				target = cubo_max(target, probe_cwnd);
@@ -1490,6 +1563,14 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 
 	if (delay_flat && c->flat_loss_state != CUBO_FLAT_LOSS_IDLE)
 		return cubo_max(CUBO_MIN_CWND, cwnd);
+
+	if (delay_flat && c->phase == CUBO_PHASE_ACTIVE_PROBE &&
+	    cubo_is_short_rtt(c) && srtt_us <= CUBO_SHORT_RTT_US && max_bw > 0U) {
+		cubo_cancel_probe(c);
+		c->target_rate = c->target_rate > 0U ?
+			cubo_min(c->target_rate, max_bw) : max_bw;
+		return cubo_max(CUBO_MIN_CWND, cwnd);
+	}
 
 	cubo_cancel_probe(c);
 	if (!(c->flags & CUBO_FLAG_EPISODE_CUT) ||
