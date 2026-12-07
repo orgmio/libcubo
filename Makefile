@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-VERSION = 0.2.0
-
+VERSION := 0.2.1
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 PWD  := $(CURDIR)
@@ -13,7 +12,7 @@ TEST_BIN := tests/test_cubo.out
 DKMS_NAME := libcubo
 DKMS_SRC  := /usr/src/$(DKMS_NAME)-$(VERSION)
 
-.PHONY: all module test check install dkms.conf dkms-install dkms-uninstall clean
+.PHONY: all module test check install dkms.conf dkms-install dkms-uninstall clean dkms-preflight
 
 all: module
 
@@ -33,6 +32,13 @@ test: $(TEST_BIN)
 
 check: test
 
+clean:
+	@if [ -d "$(KDIR)" ]; then \
+		$(MAKE) -C "$(KDIR)" M="$(PWD)" clean; \
+	fi
+	rm -f $(TEST_BIN) src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
+	rm -rf .tmp_versions
+
 install: module
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" modules_install
 	depmod -a "$(KVER)"
@@ -45,24 +51,21 @@ dkms.conf: Makefile
 		'DEST_MODULE_LOCATION[0]="/updates/dkms"' \
 		'AUTOINSTALL="yes"' \
 		'MAKE[0]="make KVER=$$kernelver VERSION=$(VERSION) module"' \
-		'CLEAN="make clean"' > $@
+		'CLEAN="make KVER=$$kernelver clean"' > $@
 
-dkms-install: dkms.conf
+dkms-preflight:
+	@command -v dkms >/dev/null || { echo "Error: install dkms first." >&2; exit 1; }
+	@test -f "$(KDIR)/Makefile" || { echo "Error: install matching kernel headers for $(KVER) (missing $(KDIR)/Makefile)." >&2; exit 1; }
+
+dkms-install: dkms-preflight dkms.conf
 	install -d "$(DKMS_SRC)/include" "$(DKMS_SRC)/src"
 	install -m 0644 Makefile Kbuild dkms.conf LICENSE README.md "$(DKMS_SRC)/"
 	install -m 0644 include/*.h "$(DKMS_SRC)/include/"
 	install -m 0644 src/*.c "$(DKMS_SRC)/src/"
-	dkms add -m "$(DKMS_NAME)" -v "$(VERSION)"
-	dkms build -m "$(DKMS_NAME)" -v "$(VERSION)"
-	dkms install -m "$(DKMS_NAME)" -v "$(VERSION)"
+	# build automatically registers new versions; --force rebuilds same-version updates.
+	dkms build -m "$(DKMS_NAME)" -v "$(VERSION)" -k "$(KVER)" --force
+	dkms install -m "$(DKMS_NAME)" -v "$(VERSION)" -k "$(KVER)" --force
 
 dkms-uninstall:
-	-dkms remove -m "$(DKMS_NAME)" -v "$(VERSION)" --all
+	dkms remove -m "$(DKMS_NAME)" -v "$(VERSION)" --all
 	rm -rf "$(DKMS_SRC)"
-
-clean:
-	@if [ -d "$(KDIR)" ]; then \
-		$(MAKE) -C "$(KDIR)" M="$(PWD)" clean; \
-	fi
-	rm -f $(TEST_BIN) dkms.conf src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
-	rm -rf .tmp_versions

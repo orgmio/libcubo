@@ -100,7 +100,6 @@ struct cubo_state {
 		cubo_u32 fast_base_bw;	/* FAST_START growth baseline (64 B/s) */
 		cubo_u32 probe_delivered;	/* Delivery watermark at probe start */
 		cubo_u32 pre_dip_rate;	/* Rate before a flat-loss trial (64 B/s) */
-		cubo_u32 plateau_pacing_rate; /* First pacing rate in a plateau run */
 	};
 
 	cubo_u32 min_rtt_us;		/* Propagation baseline RTT (us) */
@@ -113,7 +112,6 @@ struct cubo_state {
 
 	cubo_u32 next_rtt_delivered;	/* Delivered marker for packet-timed round */
 	cubo_u32 round_cnt;		/* Packet-timed RTT round counter */
-	cubo_u32 extra_acked_pkts;	/* Recent ACK aggregation allowance (pkts) */
 	cubo_u32 saved_cwnd;		/* Saved cwnd across recovery / REF_RTT */
 	union {
 		cubo_u32 ref_rtt_done_ms;	/* Dwell deadline for REF_RTT */
@@ -123,20 +121,22 @@ struct cubo_state {
 	union {
 		cubo_u32 safe_rate;	/* Pacing rate before an active probe (64 B/s) */
 		cubo_u32 flat_loss_baseline; /* Pre-trial loss fraction in basis points */
-		cubo_u32 plateau_rate;	/* First delivery rate in a plateau run */
+		cubo_u32 plateau_pacing_rate; /* First pacing rate in a plateau run */
 	};
+	cubo_u32 plateau_rate;		/* First delivery rate in a plateau run (64 B/s) */
 
+	cubo_u16 extra_acked_pkts;	/* Recent ACK aggregation allowance (pkts) */
 	cubo_u16 round_delivered;	/* Packets delivered in current round */
 	cubo_u16 round_losses;		/* Packets lost in current round */
 	cubo_u16 flags;			/* enum cubo_flags */
 
-	cubo_u8  phase;			/* enum cubo_phase */
-	cubo_u8  ca_state_prev;		/* Previous enum cubo_ca_state */
-	cubo_u8  clean_rounds;		/* Consecutive low-loss rounds */
-	cubo_u8  stall_rounds;		/* Rounds without BW growth / shrunk BW */
+	cubo_u8  phase : 2;		/* enum cubo_phase */
+	cubo_u8  ca_state_prev : 3;	/* Previous enum cubo_ca_state */
+	cubo_u8  probe_rounds : 2;	/* Rounds spent in ACTIVE_PROBE, up to 3 */
+	cubo_u8  clean_rounds : 5;	/* Consecutive low-loss rounds, up to 16 */
+	cubo_u8  stall_rounds : 3;	/* Rounds without BW growth / shrunk BW */
 	cubo_u8  flat_loss_state : 3;	/* enum cubo_flat_loss_state in cubo_core.c */
 	cubo_u8  plateau_rounds : 5;	/* Consecutive matching lossy rounds */
-	cubo_u8  probe_rounds : 2;	/* Rounds spent in ACTIVE_PROBE, up to 3 */
 	cubo_u8  plateau_backoff : 2;	/* Consecutive failed plateau re-probes */
 	cubo_u8  short_loss_backoff : 2;	/* Backoff before short-RTT loss re-probes */
 	cubo_u8  short_loss_clean : 2;	/* Round progress during short-RTT loss hold */

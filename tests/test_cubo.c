@@ -1451,6 +1451,134 @@ static void test_low_rtt_policer(void)
 	printf("[PASS] low RTT policer re-probe reached 90%% in %u RTTs\n", round);
 }
 
+static void test_state_invariants_and_union_isolation(void)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u32 pre_dip;
+	cubo_u32 first_deadline;
+
+	cubo_params_init_defaults(&params);
+	params.flat_loss_pct = 2U;
+
+	/*
+	 * 1. Plateau tracking during a flat-loss dip trial must NOT corrupt
+	 *    pre_dip_rate or flat_loss_baseline, and consecutive lossy rounds
+	 *    during RECOVERING_DIP must be able to lock onto a policer plateau.
+	 */
+	cubo_core_init(&c, 1000000ULL, 20000U, 200U, 1250U, 0ULL, &params, NULL);
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1020000ULL;
+	in.delivered = 200U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 200U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 200U;
+	in.srtt_us = 20000U;
+	in.mss = 1250U;
+	in.cwnd = 220U;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 200U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_cwnd_limited = 1;
+	cubo_core_on_ack(&c, &params, &in, &out);
+
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = (cubo_u32)((12500000ULL * 108ULL / 100ULL) >> CUBO_BW_SHIFT);
+	c.round_delivered = 200U;
+	c.round_losses = 10U;
+	c.round_bw_hi = (cubo_u32)(12500000ULL >> CUBO_BW_SHIFT);
+	c.next_rtt_delivered = in.delivered;
+
+	(void)cubo_core_ssthresh(&c, &params, in.cwnd, in.mss, in.srtt_us,
+				 CUBO_CA_OPEN);
+	cubo_core_on_state_change(&c, CUBO_CA_RECOVERY, in.cwnd);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_RECOVERING_DIP) != 0);
+	pre_dip = c.pre_dip_rate;
+	ASSERT_TRUE(pre_dip > (cubo_u32)(12500000ULL >> CUBO_BW_SHIFT));
+
+	/* Complete round 1 (SKIP_PARTIAL -> MEASURE) with >103% pacing: */
+	in.now_us += 20000ULL;
+	in.current_pacing_rate = 12500000ULL * 105ULL / 100ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 200U;
+	in.rs_losses = 8;
+	in.ca_state = CUBO_CA_RECOVERY;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.plateau_rounds == 1U);
+	ASSERT_TRUE(c.pre_dip_rate == pre_dip);
+	ASSERT_TRUE(c.flat_loss_baseline > 0U);
+
+	/* Round 2 clean delivery rebounds to intact pre_dip_rate (not plateau_rate) */
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, in.cwnd);
+	in.now_us += 20000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 200U;
+	in.rs_losses = 0;
+	in.ca_state = CUBO_CA_OPEN;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.target_rate >= pre_dip);
+
+	/*
+	 * 2. Short-RTT loss hold must NOT saturate short_loss_backoff on multi-ACK
+	 *    recovery within a single loss episode.
+	 */
+	cubo_core_init(&c, 1000000ULL, 1000U, 100U, 1250U, 0ULL, &params, NULL);
+	in.now_us = 1001000ULL;
+	in.srtt_us = 1000U;
+	in.rs_rtt_us = 1000;
+	in.rs_interval_us = 1000;
+	in.rs_delivered = 100U;
+	in.acked_sacked = 10U;
+	in.prior_delivered = 0U;
+	in.delivered = 100U;
+	in.rs_losses = 0;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
+	c.next_rtt_delivered = in.delivered + 100U;
+
+	cubo_core_on_state_change(&c, CUBO_CA_RECOVERY, in.cwnd);
+	in.ca_state = CUBO_CA_RECOVERY;
+	in.rs_losses = 2;
+	in.now_us += 100ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 10U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.short_loss_backoff == 1U);
+	first_deadline = c.flat_loss_until_ms;
+
+	/* Subsequent ACKs in the same recovery episode must keep backoff at 1 */
+	in.rs_losses = 0;
+	in.now_us += 200ULL;
+	in.delivered += 10U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.short_loss_backoff == 1U);
+	ASSERT_TRUE(c.flat_loss_until_ms == first_deadline);
+
+	/*
+	 * 3. Loss during REF_RTT must abort REF_RTT immediately in ssthresh
+	 *    before comparing against REF_RTT's drained cwnd, and undo_cwnd
+	 *    after RTO must not resurrect a stale pre-shrink saved_cwnd.
+	 */
+	c.phase = CUBO_PHASE_REF_RTT;
+	c.saved_cwnd = 300U;
+	c.ca_state_prev = CUBO_CA_OPEN;
+	(void)cubo_core_ssthresh(&c, &params, 80U, 1250U, 1000U, CUBO_CA_OPEN);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_REF_RTT_ABORTED) != 0);
+
+	cubo_core_on_state_change(&c, CUBO_CA_LOSS, 90U);
+	ASSERT_TRUE(c.saved_cwnd == 90U);
+	ASSERT_TRUE(cubo_core_undo_cwnd(&c, 10U, 85U) == 90U);
+
+	printf("[PASS] test_state_invariants_and_union_isolation\n");
+}
+
 int main(void)
 {
 	test_minmax_wraparound();
@@ -1473,6 +1601,7 @@ int main(void)
 	test_competes_with_cubic_flow();
 	test_bbr_v1_probe_bw_policer();
 	test_low_rtt_policer();
+	test_state_invariants_and_union_isolation();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }
