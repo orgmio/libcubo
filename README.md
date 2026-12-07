@@ -85,7 +85,8 @@ modprobe -r tcp_cubo
 确认卸载成功之后再执行：
 
 ```bash
-modprobe tcp_cubo && sysctl -w net.ipv4.tcp_congestion_control=cubo
+modprobe tcp_cubo
+sysctl -w net.ipv4.tcp_congestion_control=cubo
 cat /sys/module/tcp_cubo/version
 ```
 
