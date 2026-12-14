@@ -1579,6 +1579,244 @@ static void test_state_invariants_and_union_isolation(void)
 	printf("[PASS] test_state_invariants_and_union_isolation\n");
 }
 
+static void test_bug_regressions_ecn_undo_wrap_and_union(void)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u32 ss;
+
+	cubo_params_init_defaults(&params);
+
+	/*
+	 * 1. Direct ECN -> CWR without calling ssthresh() (ssthresh == INFINITE):
+	 *    - In FAST_START: must exit exponential ramp immediately;
+	 *    - In ACTIVE_PROBE: must gently bound cwnd instead of inflating to 2^31.
+	 */
+	cubo_core_init(&c, 1000000ULL, 10000U, 100U, 1460U, 0ULL, &params, NULL);
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1010000ULL;
+	in.delivered = 100U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 100U;
+	in.rs_interval_us = 10000;
+	in.rs_rtt_us = 10000;
+	in.acked_sacked = 20U;
+	in.srtt_us = 10000U;
+	in.mss = 1460U;
+	in.cwnd = 100U;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 100U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_cwnd_limited = 1;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_FAST_START);
+
+	cubo_core_on_state_change(&c, CUBO_CA_CWR, 120U);
+	in.now_us += 10000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 100U;
+	in.cwnd = 120U;
+	in.srtt_us = 16000U;
+	in.rs_rtt_us = 16000;
+	in.ca_state = CUBO_CA_CWR;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+	ASSERT_TRUE(out.cwnd < 120U);
+
+	/* Transition CWR -> RECOVERY in same episode must NOT double-cut cwnd */
+	ss = cubo_core_ssthresh(&c, &params, out.cwnd, 1460U, 16000U, CUBO_CA_CWR);
+	ASSERT_TRUE(ss == (120U * (100U - params.cong_loss_pct)) / 100U);
+	cubo_core_on_state_change(&c, CUBO_CA_OPEN, ss);
+
+	/*
+	 * 2. Bottleneck contraction must cap saved_cwnd so a subsequent spurious
+	 *    undo_cwnd cannot resurrect a giant pre-collapse window.
+	 */
+	c.saved_cwnd = 2000U;
+	c.stall_rounds = 2U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.now_us += 10000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 15U;
+	in.rs_delivered = 15U;
+	in.acked_sacked = 15U;
+	in.cwnd = 200U;
+	in.packets_in_flight = 150U;
+	in.srtt_us = 20000U;
+	in.rs_rtt_us = 20000;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	/* Trigger next round boundary to finalize contraction reset */
+	in.now_us += 10000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 15U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.saved_cwnd < 100U);
+	ASSERT_TRUE(cubo_core_undo_cwnd(&c, 20U, 25U) <= 50U);
+
+	/*
+	 * 3. Union isolation: clearing flat_loss_state while in REF_RTT must NOT
+	 *    overwrite ref_rtt_done_ms!
+	 */
+	c.phase = CUBO_PHASE_REF_RTT;
+	c.flat_loss_state = 3U; /* CUBO_FLAT_LOSS_COOLDOWN */
+	c.ref_rtt_done_ms = 555555U;
+	in.now_us = 500000ULL * 1000ULL;
+	in.srtt_us = 25000U;
+	in.rs_rtt_us = 25000;
+	in.packets_in_flight = 100U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.flat_loss_state == 0U);
+	ASSERT_TRUE(c.ref_rtt_done_ms == 555555U);
+
+	/*
+	 * 4. 25-day uptime wraparound (> 0x80000000 ms): un-armed probe_done_ms
+	 *    must allow immediate probing despite signed bit wraparound.
+	 */
+	cubo_core_init(&c, 0x90000000ULL * 1000ULL, 10000U, 100U, 1460U, 0ULL,
+		       &params, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = 100000U;
+	in.now_us = 0x90000010ULL * 1000ULL;
+	in.srtt_us = 10000U;
+	in.rs_rtt_us = 10000;
+	in.rs_interval_us = 10000;
+	in.rs_delivered = 80U;
+	in.acked_sacked = 10U;
+	in.prior_delivered = 0U;
+	in.delivered = 80U;
+	in.packets_in_flight = 80U;
+	in.ca_state = CUBO_CA_OPEN;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_ACTIVE) != 0);
+
+	printf("[PASS] test_bug_regressions_ecn_undo_wrap_and_union\n");
+}
+
+static void test_timely_rtt_calibration_and_cruise_lock(void)
+{
+	struct cubo_params params;
+	struct cubo_state c;
+	struct cubo_ack_in in;
+	struct cubo_ack_out out;
+	cubo_u32 r;
+
+	cubo_params_init_defaults(&params);
+
+	/*
+	 * 1. Timely upward route-shift calibration WITHOUT waiting 15 seconds
+	 *    and WITHOUT entering 0.75x REF_RTT throughput drop:
+	 *    Path shifts cleanly from 20ms to 36ms at normal BDP flight.
+	 *    Within ~3s (well before 15s), cubo calibrates min_rtt to 36ms!
+	 */
+	cubo_core_init(&c, 1000000ULL, 20000U, 175U, 1460U, 0ULL, &params, NULL);
+	memset(&in, 0, sizeof(in));
+	in.now_us = 1020000ULL;
+	in.delivered = 172U;
+	in.prior_delivered = 0U;
+	in.rs_delivered = 172U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 172U;
+	in.srtt_us = 20000U;
+	in.mss = 1460U;
+	in.cwnd = 180U;
+	in.cwnd_clamp = 100000U;
+	in.ssthresh = CUBO_INFINITE_SSTHRESH;
+	in.packets_in_flight = 170U;
+	in.ca_state = CUBO_CA_OPEN;
+	in.is_cwnd_limited = 1;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
+
+	/* Advance 2.6 seconds (< 15s!) with steady 36ms route shift, normal BDP flight */
+	in.now_us += 2600000ULL;
+	for (r = 0U; r < 6U; r++) {
+		in.now_us += 36000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 172U;
+		in.rs_delivered = 172U;
+		in.rs_interval_us = 20000;
+		in.rs_rtt_us = 36000;
+		in.srtt_us = 36000U;
+		in.packets_in_flight = 310U; /* ~1.0 BDP at new 36ms path */
+		in.cwnd = out.cwnd;
+		cubo_core_on_ack(&c, &params, &in, &out);
+		ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE); /* Never entered REF_RTT! */
+	}
+	ASSERT_TRUE(c.min_rtt_us == 36000U);
+
+	/*
+	 * 2. Knee-seeking cruise_lock: when probing into a full buffer raises RTT
+	 *    without increasing delivered rate, cubo engages cruise_lock, stops
+	 *    blind probing while maintaining 100% bottleneck rate, and wakes up
+	 *    immediately as soon as queue drains flat (capacity expansion)!
+	 */
+	cubo_core_init(&c, 2000000ULL, 20000U, 180U, 1460U, 0ULL, &params, NULL);
+	in.now_us = 2020000ULL;
+	in.prior_delivered = 0U;
+	in.delivered = 172U;
+	in.rs_delivered = 172U;
+	in.rs_interval_us = 20000;
+	in.rs_rtt_us = 20000;
+	in.acked_sacked = 172U;
+	in.srtt_us = 20000U;
+	in.cwnd = 190U;
+	in.packets_in_flight = 172U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.probe_rounds = 3U;
+	c.target_rate = cubo_minmax_get(&c.max_bw);
+
+	in.now_us += 20000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 172U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_ACTIVE) != 0);
+
+	/* Probe hits buffer knee: RTT rises to 28ms, delivery unchanged -> locks knee! */
+	in.now_us += 28000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 172U;
+	in.rs_rtt_us = 28000;
+	in.srtt_us = 27000U;
+	in.packets_in_flight = 220U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.cruise_lock == 1U);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_ACTIVE) == 0U);
+	ASSERT_TRUE(c.target_rate == cubo_minmax_get(&c.max_bw));
+
+	/* Stays locked (no blind upward probes) while standing queue lingers (> 1.25x min_rtt = 25ms) */
+	for (r = 0U; r < 5U; r++) {
+		in.now_us += 27000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 172U;
+		in.rs_rtt_us = 27000;
+		in.srtt_us = 27000U;
+		in.packets_in_flight = 185U;
+		cubo_core_on_ack(&c, &params, &in, &out);
+		ASSERT_TRUE(c.cruise_lock == 1U);
+		ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_ACTIVE) == 0U);
+		ASSERT_TRUE(out.pacing_rate >= cubo_core_bw_bps(&c) * 95ULL / 100ULL);
+	}
+
+	/* Queue underflows flat (link expanded!) -> wakes up immediately on the next ACK! */
+	in.now_us += 20000ULL;
+	in.prior_delivered = in.delivered;
+	in.delivered += 172U;
+	in.rs_rtt_us = 20000;
+	in.srtt_us = 20500U;
+	in.packets_in_flight = 170U;
+	cubo_core_on_ack(&c, &params, &in, &out);
+	ASSERT_TRUE(c.cruise_lock == 0U);
+	ASSERT_TRUE((c.flags & CUBO_FLAG_PROBE_ACTIVE) != 0);
+
+	printf("[PASS] test_timely_rtt_calibration_and_cruise_lock\n");
+}
+
 int main(void)
 {
 	test_minmax_wraparound();
@@ -1602,6 +1840,8 @@ int main(void)
 	test_bbr_v1_probe_bw_policer();
 	test_low_rtt_policer();
 	test_state_invariants_and_union_isolation();
+	test_bug_regressions_ecn_undo_wrap_and_union();
+	test_timely_rtt_calibration_and_cruise_lock();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }

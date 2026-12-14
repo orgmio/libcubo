@@ -5,7 +5,7 @@ tcp_cubo-y := src/tcp_cubo.o src/cubo_core.o
 
 ccflags-y := -I$(src)/include -Wall -Wextra
 ifndef CUBO_VERSION
-CUBO_VERSION := $(shell sed -n 's/^VERSION[[:space:]]*=[[:space:]]*//p' "$(src)/Makefile")
+CUBO_VERSION := $(shell sed -n 's/^VERSION[[:space:]]*:=[[:space:]]*//p; s/^VERSION[[:space:]]*=[[:space:]]*//p' "$(src)/Makefile" | head -n 1)
 endif
 ifeq ($(strip $(CUBO_VERSION)),)
 $(error Missing CUBO version in $(src)/Makefile)

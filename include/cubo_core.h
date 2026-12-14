@@ -30,6 +30,7 @@
 #define CUBO_FAST_GAIN		709U	/* ~2.77x fast pipe opening */
 #define CUBO_PROBE_GAIN		340U	/* ~1.33x continuous active probing */
 #define CUBO_HOLD_GAIN		256U	/* 1.00x smart steady-pressure hold */
+#define CUBO_SKIM_DRAIN_GAIN	246U	/* ~0.961x iso-throughput queue skim & RTT check */
 #define CUBO_GENTLE_RELIEF_GAIN	244U	/* ~0.953x subtle relief on bloated queue */
 #define CUBO_REF_RTT_GAIN	192U	/* 0.75x lightweight min_rtt refresh */
 
@@ -40,6 +41,7 @@
 #define CUBO_FAST_FLAT_ROUNDS		2U
 #define CUBO_REF_RTT_INTERVAL_MS	15000U
 #define CUBO_REF_RTT_DURATION_MS	120U
+#define CUBO_TIMELY_RTT_CHECK_MS	2500U	/* Event-driven micro-skim RTT check */
 #define CUBO_DEFAULT_HOLD_DELAY_PCT	225U	/* 2.25x min_rtt throughput-first steady hold */
 #define CUBO_DEFAULT_FLAT_LOSS_PCT	1U	/* 1% trial dip on flat-delay loss */
 #define CUBO_DEFAULT_CONG_LOSS_PCT	10U	/* 10% gentle backoff on queued congestion */
@@ -75,7 +77,8 @@ enum cubo_flags {
 	CUBO_FLAG_CONTESTING		= 1U << 9,	/* Competing flow detected: fill pipe! */
 	CUBO_FLAG_RTT_VERIFIED		= 1U << 10,	/* Completed at least one clean/REF_RTT check */
 	CUBO_FLAG_PROBE_ACTIVE		= 1U << 11,
-	CUBO_FLAG_HOLD_PROBE		= 1U << 15, /* Bits 12-14 encode the probe step */
+	CUBO_FLAG_PROBE_WAIT		= 1U << 14, /* probe_done_ms holds a valid cooldown deadline */
+	CUBO_FLAG_HOLD_PROBE		= 1U << 15, /* Bits 12-13 encode the probe step (0..2) */
 };
 
 struct cubo_minmax_sample {
@@ -133,13 +136,20 @@ struct cubo_state {
 	cubo_u8  phase : 2;		/* enum cubo_phase */
 	cubo_u8  ca_state_prev : 3;	/* Previous enum cubo_ca_state */
 	cubo_u8  probe_rounds : 2;	/* Rounds spent in ACTIVE_PROBE, up to 3 */
-	cubo_u8  clean_rounds : 5;	/* Consecutive low-loss rounds, up to 16 */
-	cubo_u8  stall_rounds : 3;	/* Rounds without BW growth / shrunk BW */
+	cubo_u8  cruise_lock : 1;	/* Buffer-full knee lock: pause blind probing */
+
+	cubo_u8  clean_rounds : 4;	/* Consecutive low-loss rounds, up to 15 */
+	cubo_u8  stall_rounds : 2;	/* Rounds without BW growth / shrunk BW (0..3) */
+	cubo_u8  skim_active : 1;	/* Iso-throughput queue skim / timely RTT check */
+	cubo_u8  skim_rounds : 1;	/* Skim progress counter (0..1+) */
+
 	cubo_u8  flat_loss_state : 3;	/* enum cubo_flat_loss_state in cubo_core.c */
 	cubo_u8  plateau_rounds : 5;	/* Consecutive matching lossy rounds */
+
 	cubo_u8  plateau_backoff : 2;	/* Consecutive failed plateau re-probes */
-	cubo_u8  short_loss_backoff : 2;	/* Backoff before short-RTT loss re-probes */
+	cubo_u8  short_loss_backoff : 2;/* Backoff before short-RTT loss re-probes */
 	cubo_u8  short_loss_clean : 2;	/* Round progress during short-RTT loss hold */
+	cubo_u8  route_shift_rounds : 2;/* Consecutive stable elevated-floor rounds (0..3) */
 };
 
 /* Tunable parameters (populated from kernel module_param or defaults) */
