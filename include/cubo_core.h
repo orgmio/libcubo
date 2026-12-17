@@ -43,7 +43,8 @@
 #define CUBO_REF_RTT_DURATION_MS	120U
 #define CUBO_TIMELY_RTT_CHECK_MS	2500U	/* Event-driven micro-skim RTT check */
 #define CUBO_DEFAULT_HOLD_DELAY_PCT	225U	/* 2.25x min_rtt throughput-first steady hold */
-#define CUBO_DEFAULT_FLAT_LOSS_PCT	1U	/* 1% trial dip on flat-delay loss */
+#define CUBO_DEFAULT_FLAT_LOSS_PCT	2U	/* 2% trial dip on flat-delay loss */
+#define CUBO_LOSS_OBSERVE_US		3000000ULL /* 3s loss observation window */
 #define CUBO_DEFAULT_CONG_LOSS_PCT	10U	/* 10% gentle backoff on queued congestion */
 #define CUBO_LOW_QUEUE_FLOOR_US		1500U	/* 1.5 ms jitter guard on low-RTT LAN/DC */
 #define CUBO_MIN_CWND			4U	/* >= 4 pkts preserves 3-SACK fast recovery */

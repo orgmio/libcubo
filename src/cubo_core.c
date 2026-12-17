@@ -2002,6 +2002,13 @@ static cubo_u32 cubo_update_cwnd(struct cubo_state *c,
 void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		      const struct cubo_ack_in *in, struct cubo_ack_out *out)
 {
+	struct cubo_ack_in local_in = *in;
+	if (c->flat_loss_state != 7U && local_in.rs_losses > 0 && c->flat_loss_until_ms != 0U) {
+		cubo_u32 obs_now_ms = cubo_now_ms(local_in.now_us);
+		if ((cubo_s32)(obs_now_ms - c->flat_loss_until_ms) >= 0)
+			c->flat_loss_state = 7U;
+	}
+	in = &local_in;
 	cubo_u32 now_ms = cubo_now_ms(in->now_us);
 	cubo_u32 cwnd;
 	bool bw_contracted;
@@ -2059,6 +2066,8 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	cubo_update_pacing_rate(c, params, in, cwnd, &out->pacing_rate);
 	if (c->phase == CUBO_PHASE_ACTIVE_PROBE)
 		c->prev_srtt_us = in->srtt_us;
+	if (c->flat_loss_state == 7U)
+		out->cwnd = in->cwnd_clamp;
 }
 
 cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *params,
