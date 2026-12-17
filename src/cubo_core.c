@@ -446,6 +446,11 @@ static void cubo_hold_plateau(struct cubo_state *c, cubo_u32 now_ms)
 		now_ms, CUBO_PLATEAU_HOLD_MS << c->plateau_backoff);
 }
 
+static bool cubo_is_short_rtt(const struct cubo_state *c)
+{
+	return c->min_rtt_us > 0U && c->min_rtt_us <= CUBO_SHORT_RTT_US;
+}
+
 static void cubo_recheck_plateau(struct cubo_state *c,
 				 const struct cubo_ack_in *in)
 {
@@ -462,9 +467,14 @@ static void cubo_recheck_plateau(struct cubo_state *c,
 		return;
 	}
 
-	/* Even the 1% headroom can reveal that a hard policer has opened up. */
-	if (!in->is_app_limited && c->round_losses == 0U &&
-	    (cubo_u64)rate * 200U >= (cubo_u64)c->plateau_rate * 201U) {
+	/* Evaluate the completed round even after the re-probe timer expires.
+	 * Persistent random loss can prevent any loss-free round on a WAN.
+	 */
+	if (!in->is_app_limited && !in->is_rwnd_limited &&
+	    ((c->round_losses == 0U &&
+	      (cubo_u64)rate * 200U >= (cubo_u64)c->plateau_rate * 201U) ||
+	     (!cubo_is_short_rtt(c) && !cubo_is_ack_queued(c, in) &&
+	      (cubo_u64)rate * 100U >= (cubo_u64)c->plateau_rate * 103U))) {
 		c->target_rate = rate;
 		cubo_clear_flat_loss_trial(c);
 		c->flags &= ~(cubo_u16)CUBO_FLAG_HAS_FLAT_LOSS;
@@ -478,17 +488,13 @@ static void cubo_recheck_plateau(struct cubo_state *c,
 				c->plateau_backoff++;
 			cubo_hold_plateau(c, now_ms);
 		}
-	} else if (expired && !in->is_app_limited && in->ca_state != CUBO_CA_LOSS) {
-		c->target_rate = cubo_plateau_pacing_rate(c, 103U);
+	} else if (expired && !in->is_app_limited && !in->is_rwnd_limited &&
+		   in->ca_state != CUBO_CA_LOSS && !cubo_is_ack_queued(c, in)) {
+		c->target_rate = cubo_plateau_pacing_rate(c, cubo_is_short_rtt(c) ? 103U : 108U);
 		c->flat_loss_state = CUBO_FLAT_LOSS_REPROBE;
 		c->flat_loss_until_ms = cubo_deadline_ms(
 			now_ms, 2U * cubo_max(in->srtt_us / 1000U, 1U));
 	}
-}
-
-static bool cubo_is_short_rtt(const struct cubo_state *c)
-{
-	return c->min_rtt_us > 0U && c->min_rtt_us <= CUBO_SHORT_RTT_US;
 }
 
 static void cubo_start_short_loss_hold(struct cubo_state *c,
@@ -2013,13 +2019,6 @@ static cubo_u32 cubo_update_cwnd(struct cubo_state *c,
 void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		      const struct cubo_ack_in *in, struct cubo_ack_out *out)
 {
-	struct cubo_ack_in local_in = *in;
-	if (c->flat_loss_state != 7U && local_in.rs_losses > 0 && c->flat_loss_until_ms != 0U) {
-		cubo_u32 obs_now_ms = cubo_now_ms(local_in.now_us);
-		if ((cubo_s32)(obs_now_ms - c->flat_loss_until_ms) >= 0)
-			c->flat_loss_state = 7U;
-	}
-	in = &local_in;
 	cubo_u32 now_ms = cubo_now_ms(in->now_us);
 	cubo_u32 cwnd;
 	bool bw_contracted;
@@ -2028,7 +2027,6 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 		c->next_rtt_delivered = in->delivered;
 
 	if (c->flat_loss_state != CUBO_FLAT_LOSS_IDLE &&
-	    c->flat_loss_state != 7U &&
 	    in->ca_state != CUBO_CA_CWR &&
 	    (cubo_is_ack_queued(c, in) ||
 	     (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN &&
@@ -2078,17 +2076,22 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *params,
 	cubo_update_pacing_rate(c, params, in, cwnd, &out->pacing_rate);
 	if (c->phase == CUBO_PHASE_ACTIVE_PROBE)
 		c->prev_srtt_us = in->srtt_us;
-	if (c->flat_loss_state == 7U) {
-		cubo_u32 best_bw = cubo_max(cubo_minmax_get(&c->max_bw), c->target_rate);
-		cubo_u64 probe_rate = cubo_bw_to_rate_bps(best_bw, params->probe_gain, in->max_pacing_rate);
-		c->cruise_lock = 0U;
-		c->skim_active = 0U;
-		c->stall_rounds = 0U;
-		if (best_bw > 0U)
-			c->target_rate = best_bw;
-		out->cwnd = in->cwnd_clamp;
-		if (probe_rate > out->pacing_rate)
-			out->pacing_rate = probe_rate;
+
+	/* A lossy but unqueued path can stay in Recovery for many rounds.
+	 * Probe from measured delivery, without raising the saved target or
+	 * bypassing the congestion window. Re-evaluate on every ACK.
+	 */
+	if (!bw_contracted && c->phase == CUBO_PHASE_ACTIVE_PROBE &&
+	    in->ca_state == CUBO_CA_RECOVERY && (c->flags & CUBO_FLAG_HAS_RTT) &&
+	    in->rs_rtt_us > 0 && in->acked_sacked && !in->is_app_limited &&
+	    !in->is_rwnd_limited && !c->stall_rounds && !cubo_is_ack_queued(c, in) &&
+	    !cubo_is_short_rtt(c) && c->flat_loss_state < CUBO_FLAT_LOSS_PLATEAU) {
+		cubo_u32 gain = cubo_min(params->probe_gain, CUBO_GAIN_UNIT + 32U);
+		cubo_u64 rate = cubo_bw_to_rate_bps(cubo_minmax_get(&c->max_bw),
+						   gain, in->max_pacing_rate);
+
+		if (rate > out->pacing_rate)
+			out->pacing_rate = rate;
 	}
 }
 
@@ -2096,8 +2099,6 @@ cubo_u32 cubo_core_ssthresh(struct cubo_state *c, const struct cubo_params *para
 			    cubo_u32 cwnd, cubo_u32 mss, cubo_u32 srtt_us,
 			    cubo_u8 ca_state)
 {
-	if (c->flat_loss_state == 7U)
-		return cubo_max(CUBO_MIN_CWND, cwnd);
 	cubo_u32 bdp = cubo_core_bdp_pkts(c, mss);
 	cubo_u32 max_bw = cubo_minmax_get(&c->max_bw);
 	cubo_u32 flat_keep = 100U - cubo_clamp(params->flat_loss_pct, 1U, 2U);

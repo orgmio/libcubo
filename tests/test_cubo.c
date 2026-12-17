@@ -673,7 +673,7 @@ static void test_persistent_flat_loss_cooldown(void)
 	rate = c.target_rate;
 	(void)cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, in.srtt_us, CUBO_CA_OPEN);
 	ASSERT_TRUE(c.target_rate <= rate);
-	ASSERT_TRUE((c.flags & CUBO_FLAG_RECOVERING_DIP) || c.flat_loss_state == 7U || c.target_rate <= rate);
+	ASSERT_TRUE(out.cwnd < in.cwnd_clamp);
 
 	/* Queued congestion overrides a pending flat-loss trial. */
 	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, in.cwnd, in.mss, 40000U,
@@ -1817,8 +1817,47 @@ static void test_timely_rtt_calibration_and_cruise_lock(void)
 	printf("[PASS] test_timely_rtt_calibration_and_cruise_lock\n");
 }
 
+static void test_wan_recovery(unsigned seed)
+{
+	const double loss[] = { 0.0, 0.01, 0.03, 0.05 };
+	unsigned i;
+
+	for (i = 0; i < sizeof(loss) / sizeof(loss[0]); i++) {
+		struct sim_link link = { 18750000ULL, 150000U, 250U, 1460U, loss[i] };
+		struct sim_flow f;
+		unsigned n, recovered = 0, peak = 0, clamps = 0;
+		double avg = 0;
+
+		sim_flow_init(&f, &link);
+		for (n = 1; n <= 100; n++) {
+			cubo_u32 rtt;
+			double rate;
+
+			link.bw_bps = n > 30 && n <= 40 ? 3750000ULL : 18750000ULL;
+			rate = sim_step_round(&f, &link, n + seed, NULL, &rtt);
+			if (n > 40 && !recovered && rate >= 0.85 * link.bw_bps)
+				recovered = n - 40;
+			if (f.cwnd == 1000000U)
+				clamps++;
+			if (n > 70) {
+				avg += rate / 30.0;
+				if (rtt > peak)
+					peak = rtt;
+			}
+		}
+		printf("WAN seed=%u %.0f%%: %.2f Mbps, recovery=%u rounds, peak queue=%u us, clamps=%u\n",
+		       seed, loss[i] * 100, avg / 125000, recovered, peak - link.prop_rtt_us, clamps);
+		ASSERT_TRUE(recovered && recovered <= 30U);
+		ASSERT_TRUE(avg >= 0.90 * link.bw_bps);
+		ASSERT_TRUE(peak - link.prop_rtt_us <= 20000U);
+		ASSERT_TRUE(clamps == 0U);
+	}
+}
+
 int main(void)
 {
+	for (unsigned seed = 0; seed < 1000; seed += 100)
+		test_wan_recovery(seed);
 	test_minmax_wraparound();
 	test_overlapping_delivery_samples();
 	test_fast_startup_with_random_loss();
