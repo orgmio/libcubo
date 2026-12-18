@@ -388,6 +388,34 @@ static void test_continuous_probe_saturates_bandwidth_expansion(void)
 	       expand_reach_rtts, post_expand_avg * 8.0 / 1e6);
 }
 
+static void test_wan_expansion(void)
+{
+	struct sim_link link = {
+		.bw_bps = 20ULL * 125000U, .prop_rtt_us = 120000U,
+		.buffer_pkts = 500U, .mss = 1460U,
+	};
+	struct sim_flow f;
+	unsigned int reached = 0, peak = 0;
+
+	sim_flow_init(&f, &link);
+	for (unsigned int i = 1; i <= 25; i++)
+		sim_step_round(&f, &link, i, NULL, NULL);
+
+	link.bw_bps *= 10;
+	for (unsigned int i = 1; i <= 60; i++) {
+		cubo_u32 rtt;
+		double rate = sim_step_round(&f, &link, i + 25, NULL, &rtt);
+
+		if (!reached && rate >= 0.9 * link.bw_bps)
+			reached = i;
+		if (rtt > peak)
+			peak = rtt;
+	}
+	printf("WAN 20 -> 200 Mbps: 90%% in %u RTTs, peak RTT %u us\n", reached, peak);
+	ASSERT_TRUE(reached && reached <= 22U);
+	ASSERT_TRUE(peak <= link.prop_rtt_us + 25000U);
+}
+
 /* Feed back the paced bytes actually deliverable at a fixed elevated RTT. */
 static void test_stable_hold_capacity(unsigned capacity_mbps)
 {
@@ -1897,6 +1925,7 @@ int main(void)
 	test_overlapping_delivery_samples();
 	test_fast_startup_with_random_loss();
 	test_continuous_probe_saturates_bandwidth_expansion();
+	test_wan_expansion();
 	test_stable_hold_capacity(450U);
 	test_stable_hold_capacity(500U);
 	test_probe_feedback_and_cwr();

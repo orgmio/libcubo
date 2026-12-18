@@ -1310,7 +1310,7 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 				     const struct cubo_ack_in *in,
 				     bool feedback_ok, bool hold_probe)
 {
-	static const cubo_u8 steps[] = { 2U, 4U, 8U };
+	static const cubo_u8 steps[] = { 2U, 4U, 8U, 16U };
 	cubo_u32 step = (c->flags & CUBO_PROBE_STEP_MASK) >> CUBO_PROBE_STEP_SHIFT;
 	cubo_u32 now_ms = cubo_now_ms(in->now_us);
 	cubo_u32 rtt_ms = cubo_max(in->srtt_us / 1000U, 1U);
@@ -1389,10 +1389,17 @@ static void cubo_run_bandwidth_probe(struct cubo_state *c,
 	}
 
 	if (feedback_ok && !in->is_app_limited && in->rs_rtt_us > 0 && expired) {
-		cubo_u32 gain = cubo_min(hold_probe ? 2U : (cubo_u32)steps[step],
+		cubo_u32 pct = hold_probe ? 2U : steps[step];
+		cubo_u32 gain;
+		cubo_u64 candidate;
+
+		if (c->min_rtt_us < 80000U || in->ca_state != CUBO_CA_OPEN ||
+		    c->round_losses || cubo_is_ack_queued(c, in))
+			pct = cubo_min(pct, 8U);
+		gain = cubo_min(pct,
 				       ((cubo_max(params->probe_gain, CUBO_GAIN_UNIT + 1U) -
 					 CUBO_GAIN_UNIT) * 100ULL + 255U) >> CUBO_GAIN_SHIFT);
-		cubo_u64 candidate = c->target_rate +
+		candidate = c->target_rate +
 			cubo_max(cubo_div_u64_u32((cubo_u64)c->target_rate * gain, 100U),
 				 1ULL);
 
