@@ -346,6 +346,88 @@ static void test_fast_startup_with_random_loss(void)
 	       (double)cubo_core_bw_bps(&f.ca) * 8.0 / 1e6);
 }
 
+static void test_small_startup_flight(void)
+{
+	struct cubo_params p;
+	struct cubo_ack_out out;
+	struct cubo_ack_in in = {
+		.now_us = 1060000, .srtt_us = 60000, .rs_rtt_us = 60000,
+		.rs_interval_us = 60000, .mss = 1200, .rs_delivered = 60,
+		.acked_sacked = 60, .delivered = 60, .cwnd = 120,
+		.packets_in_flight = 60, .is_cwnd_limited = 1,
+		.current_pacing_rate = 3600000,
+	};
+	struct cubo_state start, c;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&start, 1000000, in.srtt_us, in.cwnd, in.mss, 0, &p, NULL);
+	/* The last flight grew from 30 to 60 deliveries, but lost two packets. */
+	start.fast_base_bw = 600000 >> CUBO_BW_SHIFT;
+	start.round_bw_hi = 1200000 >> CUBO_BW_SHIFT;
+	cubo_minmax_reset(&start.max_bw, 0, start.round_bw_hi);
+	start.round_delivered = 60;
+	start.round_losses = 2;
+	start.samples = 30;
+	c = start;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_FAST_START && out.pacing_rate == 1800000);
+
+	/* A plateau ends the grace period, even if there was no second loss. */
+	in.prior_delivered = in.delivered;
+	in.delivered += 60;
+	in.now_us += 60000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase != CUBO_PHASE_FAST_START);
+
+	c = start;
+	c.round_losses = 3;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase != CUBO_PHASE_FAST_START);
+	c = start;
+	c.elevated = c.samples;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase != CUBO_PHASE_FAST_START);
+	puts("[PASS] test_small_startup_flight");
+}
+
+static void test_sparse_loss_refill(void)
+{
+	struct cubo_params p;
+	struct cubo_state base, c;
+	struct cubo_ack_out out;
+	struct cubo_ack_in in = {
+		.now_us = 1060000, .srtt_us = 60000, .rs_rtt_us = 60000,
+		.rs_interval_us = 60000, .mss = 1200, .rs_delivered = 500,
+		.acked_sacked = 10, .delivered = 510, .cwnd = 450, .ssthresh = 450,
+		.packets_in_flight = 440, .ca_state = CUBO_CA_RECOVERY, .rs_losses = 1,
+	};
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&base, 1000000, in.srtt_us, in.cwnd, in.mss, 0, &p, NULL);
+	base.phase = CUBO_PHASE_ACTIVE_PROBE;
+	base.next_rtt_delivered = 500;
+	base.lossy = 1;
+	cubo_minmax_reset(&base.max_bw, 0, 10000000 >> CUBO_BW_SHIFT);
+	c = base;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 12500000 && out.cwnd == 750);
+
+	c = base;
+	c.policer = 1;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 10000000 && out.cwnd == 450);
+	c = base;
+	in.rs_losses = 6;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 10000000 && out.cwnd == 450);
+	c = base;
+	in.rs_losses = 1;
+	in.srtt_us = 72000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 10000000 && out.cwnd == 450);
+	puts("[PASS] test_sparse_loss_refill");
+}
+
 static void test_continuous_probe_saturates_bandwidth_expansion(void)
 {
 	/* Start at 100 Mbps, then expand link 3x to 300 Mbps mid-connection */
@@ -412,7 +494,7 @@ static void test_wan_expansion(void)
 			peak = rtt;
 	}
 	printf("WAN 20 -> 200 Mbps: 90%% in %u RTTs, peak RTT %u us\n", reached, peak);
-	ASSERT_TRUE(reached && reached <= 22U);
+	ASSERT_TRUE(reached && reached <= 16U);
 	ASSERT_TRUE(peak <= link.prop_rtt_us + 25000U);
 }
 
@@ -1263,13 +1345,15 @@ static void test_probe_watermark_and_jitter(void)
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(c.step == 1 && !(c.flags & CUBO_FLAG_PROBE_ACTIVE));
 
-	in.now_us += 100000;
+	/* Fresh low-RTT delivery allows the next probe without a full RTT of cruise. */
+	in.now_us += 1000;
 	in.prior_delivered = in.delivered;
 	in.delivered += 10;
 	in.max_pacing_rate = 1600000;
 	in.cwnd_clamp = 80;
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(cubo_core_pacing_gain_q8(&c, &p, in.srtt_us) == 358);
+	ASSERT_TRUE(c.probe_delivered == in.delivered && !(c.flags & CUBO_PROBE_OK));
 	ASSERT_TRUE(out.pacing_rate == in.max_pacing_rate && out.cwnd == 80);
 	in.rs_losses = 1;
 	cubo_core_on_ack(&c, &p, &in, &out);
@@ -1336,6 +1420,8 @@ int main(void)
 	test_minmax_wraparound();
 	test_overlapping_delivery_samples();
 	test_fast_startup_with_random_loss();
+	test_small_startup_flight();
+	test_sparse_loss_refill();
 	test_continuous_probe_saturates_bandwidth_expansion();
 	test_wan_expansion();
 	test_stable_hold_capacity(450U);

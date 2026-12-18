@@ -83,7 +83,7 @@ struct cubo_state {
 	cubo_u16 flags, round_delivered, round_losses;
 	cubo_u8 samples, elevated;
 	cubo_u8 phase, ca_state_prev;
-	cubo_u8 step : 2, stall_rounds : 3, queued : 2, quick : 1;
+	cubo_u8 step : 2, stall_rounds : 3, queued : 2, startup_guard : 1;
 	cubo_u8 candidates : 2, wait_rounds : 3, policer : 1, lossy : 2;
 };
 
