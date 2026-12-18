@@ -1196,7 +1196,11 @@ static void cubo_check_fast_start_done(struct cubo_state *c,
 		in->srtt_us > ((c->min_rtt_us * 9U) >> 2) &&
 		(in->srtt_us - c->min_rtt_us) > 35000U;
 
-	if (cur_bw > 0U && !in->is_app_limited) {
+	/* Sparse control traffic cannot establish a delivery plateau. */
+	if (cur_bw > 0U && !in->is_app_limited &&
+	    (in->is_cwnd_limited ||
+	     (cubo_u64)in->packets_in_flight + c->round_delivered >= CUBO_MIN_CWND ||
+	     cubo_is_ack_queued(c, in) || c->round_losses > 0U)) {
 		cubo_u64 thresh = ((cubo_u64)c->fast_base_bw * 5ULL) >> 2;
 
 		if ((cubo_u64)cur_bw >= thresh) {
@@ -1644,8 +1648,11 @@ static void cubo_advance_active_probe(struct cubo_state *c,
 	} else {
 		if (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN ||
 		    (delay_flat && (c->flags & CUBO_FLAG_HAS_FLAT_LOSS))) {
-			/* Policer-friendly micro-probe (~+2.3% per RTT) */
+			/* After an ineffective rate dip, scale recovery by RTT. */
 			gain_delta = 6U;
+			if (c->flat_loss_state == CUBO_FLAT_LOSS_COOLDOWN &&
+			    delay_flat && in->ca_state < CUBO_CA_LOSS)
+				gain_delta = cubo_clamp(c->min_rtt_us / 5000U, 6U, 24U);
 		}
 
 		num = ((cubo_u64)c->target_rate * (cubo_u64)gain_delta *
@@ -1758,6 +1765,15 @@ static void cubo_update_pacing_rate(const struct cubo_state *c,
 		 */
 		if (max_bw > 0U && c->round_cnt >= 2U && bw_rate > 0ULL) {
 			cubo_u64 max_cwnd_pace = bw_rate << 1;
+
+			if (!c->fast_base_bw && !cubo_is_ack_queued(c, in) &&
+			    in->ca_state < CUBO_CA_CWR) {
+				cubo_u64 initial = cubo_cwnd_to_rate_bps(
+					cubo_min(new_cwnd, c->saved_cwnd), in->mss,
+					ref_rtt, start_gain, in->max_pacing_rate);
+
+				max_cwnd_pace = cubo_max(max_cwnd_pace, initial);
+			}
 			if (cwnd_rate > max_cwnd_pace)
 				cwnd_rate = max_cwnd_pace;
 		}

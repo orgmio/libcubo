@@ -1088,6 +1088,41 @@ static void test_rto_tail_loss_self_healing(void)
 	       post_rto_avg * 8.0 / 1e6);
 }
 
+static void test_sparse_startup(void)
+{
+	struct cubo_state c;
+	struct cubo_params p;
+	struct cubo_ack_in in = {
+		.now_us = 1000000ULL, .srtt_us = 120000U,
+		.rs_interval_us = 120000, .rs_rtt_us = 120000,
+		.rs_delivered = 1U, .acked_sacked = 1U,
+		.cwnd = 10U, .mss = 1460U, .ssthresh = CUBO_INFINITE_SSTHRESH,
+	};
+	struct cubo_ack_out out;
+	cubo_u64 initial;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, in.now_us, in.srtt_us, in.cwnd, in.mss, 0U, &p, &initial);
+	in.current_pacing_rate = initial;
+	for (unsigned int i = 0; i < 10; i++) {
+		in.now_us += 240000U;
+		in.prior_delivered = in.delivered++;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		in.cwnd = out.cwnd;
+		in.current_pacing_rate = out.pacing_rate;
+	}
+	ASSERT_TRUE(c.phase == CUBO_PHASE_FAST_START);
+	ASSERT_TRUE(out.pacing_rate >= initial);
+	ASSERT_TRUE(c.fast_base_bw == 0U);
+
+	in.is_cwnd_limited = 1;
+	in.packets_in_flight = in.cwnd - 1U;
+	in.now_us += in.srtt_us;
+	in.prior_delivered = in.delivered++;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.fast_base_bw > 0U);
+}
+
 static void test_startup_handshake_and_pacing_ramp(void)
 {
 	struct cubo_state c;
@@ -1874,6 +1909,7 @@ int main(void)
 	test_bottleneck_shrink_shallow_and_deep();
 	test_lossy_wan_throughput();
 	test_rto_tail_loss_self_healing();
+	test_sparse_startup();
 	test_startup_handshake_and_pacing_ramp();
 	test_competes_with_cubic_flow();
 	test_bbr_v1_probe_bw_policer();
