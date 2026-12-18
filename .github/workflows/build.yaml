@@ -15,6 +15,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@main
       
+      - name: Check code
+        shell: bash
+        run: |
+          make test
+
       - name: Get version
         id: get_version
         shell: bash

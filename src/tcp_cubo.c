@@ -2,8 +2,6 @@
 /*
  * tcp_cubo.c - Linux kernel TCP congestion control module for cubo
  *
- * cubo uses fast pipe opening, continuous active bandwidth probing with smart
- * steady-pressure hold, and differentiated loss backoff with a short trial and cooldown for flat RTT.
  */
 
 #include <linux/inet_diag.h>
@@ -60,32 +58,12 @@ static inline void cubo_snd_cwnd_set(struct tcp_sock *tp, u32 val)
 static uint param_startup_gain __read_mostly = CUBO_FAST_GAIN;
 module_param_named(startup_gain, param_startup_gain, uint, 0644);
 MODULE_PARM_DESC(startup_gain,
-		 "Fast-start pacing/cwnd gain in 1/256 units (default 709 = 2.77x)");
+		 "Fast-start pacing gain (cwnd gain capped at 709) in 1/256 units (default 768 = 3x)");
 
 static uint param_probe_gain __read_mostly = CUBO_PROBE_GAIN;
 module_param_named(probe_gain, param_probe_gain, uint, 0644);
 MODULE_PARM_DESC(probe_gain,
-		 "Continuous active probing gain in 1/256 units (default 340 = 1.33x)");
-
-static uint param_plateau_rounds __read_mostly = CUBO_DEFAULT_PLATEAU_ROUNDS;
-module_param_named(plateau_rounds, param_plateau_rounds, uint, 0644);
-MODULE_PARM_DESC(plateau_rounds,
-		 "Matching lossy rounds before plateau hold (2-31, default 2)");
-
-static uint param_flat_loss_pct __read_mostly = CUBO_DEFAULT_FLAT_LOSS_PCT;
-module_param_named(flat_loss_pct, param_flat_loss_pct, uint, 0644);
-MODULE_PARM_DESC(flat_loss_pct,
-		 "Rate reduction % on sudden loss with flat delay (1-2, default 1)");
-
-static uint param_cong_loss_pct __read_mostly = CUBO_DEFAULT_CONG_LOSS_PCT;
-module_param_named(cong_loss_pct, param_cong_loss_pct, uint, 0644);
-MODULE_PARM_DESC(cong_loss_pct,
-		 "Gentle rate backoff % on queued congestion loss (default 10)");
-
-static uint param_hold_delay_pct __read_mostly = CUBO_DEFAULT_HOLD_DELAY_PCT;
-module_param_named(hold_delay_pct, param_hold_delay_pct, uint, 0644);
-MODULE_PARM_DESC(hold_delay_pct,
-		 "Smart steady-pressure hold threshold in % of min_rtt (0=off, default 225)");
+		 "Probe gain ceiling in 1/256 units (default 384 = 1.5x)");
 
 static uint param_probe_rtt_interval_ms __read_mostly = CUBO_REF_RTT_INTERVAL_MS;
 module_param_named(probe_rtt_interval_ms, param_probe_rtt_interval_ms, uint, 0644);
@@ -95,17 +73,12 @@ MODULE_PARM_DESC(probe_rtt_interval_ms,
 static uint param_probe_rtt_duration_ms __read_mostly = CUBO_REF_RTT_DURATION_MS;
 module_param_named(probe_rtt_duration_ms, param_probe_rtt_duration_ms, uint, 0644);
 MODULE_PARM_DESC(probe_rtt_duration_ms,
-		 "REF_RTT dwell duration in milliseconds (default 120)");
+		 "REF_RTT timeout floor in milliseconds (default 200)");
 
 static void cubo_load_params(struct cubo_params *p)
 {
 	p->startup_gain = clamp_t(u32, READ_ONCE(param_startup_gain), 256U, 2048U);
 	p->probe_gain = clamp_t(u32, READ_ONCE(param_probe_gain), 257U, 1024U);
-	p->plateau_rounds = clamp_t(u32, READ_ONCE(param_plateau_rounds),
-				    2U, CUBO_MAX_PLATEAU_ROUNDS);
-	p->flat_loss_pct = clamp_t(u32, READ_ONCE(param_flat_loss_pct), 1U, 2U);
-	p->cong_loss_pct = clamp_t(u32, READ_ONCE(param_cong_loss_pct), 5U, 70U);
-	p->hold_delay_pct = min_t(u32, READ_ONCE(param_hold_delay_pct), 10000U);
 	p->probe_rtt_interval_ms = clamp_t(u32, READ_ONCE(param_probe_rtt_interval_ms),
 					   1000U, 600000U);
 	p->probe_rtt_duration_ms = clamp_t(u32, READ_ONCE(param_probe_rtt_duration_ms),
