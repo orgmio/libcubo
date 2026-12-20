@@ -608,21 +608,33 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 	}
 }
 
-static bool can_refill(const struct cubo_state *c, const struct cubo_ack_in *in,
+static cubo_u32 refill_gain(const struct cubo_state *c, const struct cubo_ack_in *in,
 		       cubo_u32 bdp)
 {
+	cubo_u32 r = c->min_rtt_us;
+	bool flat;
+
 	if (in->ca_state != CUBO_CA_RECOVERY || c->shrink_bw || c->queued ||
 	    in->is_app_limited || in->is_rwnd_limited || !in->acked_sacked ||
-	    in->rs_rtt_us <= 0 || (cubo_u32)in->rs_rtt_us > c->min_rtt_us + c->min_rtt_us / 20)
-		return false;
-	if (c->phase == CUBO_PHASE_FAST_START || c->lossy >= 2)
-		return true;
+	    in->rs_rtt_us <= 0 || !r)
+		return 0;
 
-	/* Refill one round earlier only for sparse loss on an uncongested path. */
-	return c->phase == CUBO_PHASE_ACTIVE_PROBE && c->lossy && !c->policer &&
-		!(c->flags & (CUBO_RESTRICTED | CUBO_DRAINING)) &&
-		100U * c->round_losses <= bdp && in->srtt_us &&
-		in->srtt_us <= c->min_rtt_us + c->min_rtt_us / 10;
+	flat = (cubo_u32)in->rs_rtt_us <= r + r / 20;
+	if (flat && c->phase == CUBO_PHASE_FAST_START)
+		return STARTUP_REFILL_GAIN;
+	if (flat && c->lossy >= 2)
+		return 320;
+
+	/* Allow a smaller refill after a modest delay shift, but only for
+	 * sparse losses below the queue threshold.
+	 */
+	if (c->phase != CUBO_PHASE_ACTIVE_PROBE || !c->lossy || c->policer ||
+	    (c->flags & (CUBO_RESTRICTED | CUBO_DRAINING)) ||
+	    100U * c->round_losses > bdp || !in->srtt_us ||
+	    in->srtt_us > r + r / 10 ||
+	    (cubo_u32)in->rs_rtt_us > r + cubo_max(5000U, r / 20 * 3))
+		return 0;
+	return flat ? 320U : 282U; /* Q8: 1.25x or 1.10x */
 }
 
 void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
@@ -631,7 +643,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	cubo_u32 bw, gain, bdp, target, d, cwnd = in->cwnd;
 	cubo_u64 pace = in->current_pacing_rate;
 	bool recovery = in->ca_state >= CUBO_CA_CWR;
-	bool refill;
+	cubo_u32 refill;
 
 	observe_rtt(c, in, cubo_now_ms(in->now_us));
 	d = measure(c, in);
@@ -639,7 +651,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	bw = cubo_minmax_get(&c->max_bw);
 	bdp = cubo_core_bdp_pkts(c, in->mss);
 	gain = cubo_core_pacing_gain_q8(c, p, in->srtt_us);
-	refill = can_refill(c, in, bdp);
+	refill = refill_gain(c, in, bdp);
 	target = scale(bdp, cubo_core_cwnd_gain_q8(c, p));
 	if (c->flags & CUBO_RESTORE) {
 		cwnd = cubo_min(cubo_max(c->saved_cwnd, bdp), target);
@@ -678,7 +690,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 		if (refill) {
 			base = bw;
 			gain = c->phase == CUBO_PHASE_FAST_START ?
-				cubo_min(p->startup_gain, STARTUP_REFILL_GAIN) : 320;
+				cubo_min(p->startup_gain, refill) : refill;
 		} else if (recovery)
 			gain = cubo_min(gain, 256U);
 		/* Keep the rate cap independent of the per-ACK drain gain. */

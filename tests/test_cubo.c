@@ -425,6 +425,17 @@ static void test_sparse_loss_refill(void)
 	in.srtt_us = 72000;
 	cubo_core_on_ack(&c, &p, &in, &out);
 	ASSERT_TRUE(out.pacing_rate == 10000000 && out.cwnd == 450);
+	/* Persistent 10% delay shift permits a bounded refill. */
+	c = base;
+	in.srtt_us = in.rs_rtt_us = 66000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 11015625 && out.cwnd == 750);
+
+	c = base;
+	c.lossy = 2;
+	in.rs_rtt_us = 69001;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(out.pacing_rate == 10000000 && out.cwnd == 450);
 	puts("[PASS] test_sparse_loss_refill");
 }
 
