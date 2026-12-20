@@ -500,6 +500,9 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 		if (in->ca_state == CUBO_CA_CWR && c->phase == CUBO_PHASE_FAST_START) {
 			c->phase = CUBO_PHASE_DRAIN;
 			c->phase_start_us = now;
+			elapsed = 0;
+			c->flags |= CUBO_RESTRICTED;
+			c->target_rate = 0; /* Seed the cap from the first valid sample. */
 		}
 	}
 	if (c->phase == CUBO_PHASE_REF_RTT) {
@@ -667,15 +670,20 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	if (bw) {
 		cubo_u32 base = (c->flags & PROBING) ? c->safe_rate : bw;
 
-		if (c->flags & CUBO_RESTRICTED)
+		if (c->flags & CUBO_RESTRICTED) {
+			if (!c->target_rate)
+				c->target_rate = cubo_max(1U, (cubo_u32)cubo_div_u64_u32(9ULL * bw, 10));
 			base = cubo_min(base, c->target_rate);
+		}
 		if (refill) {
 			base = bw;
 			gain = c->phase == CUBO_PHASE_FAST_START ?
 				cubo_min(p->startup_gain, STARTUP_REFILL_GAIN) : 320;
 		} else if (recovery)
 			gain = cubo_min(gain, 256U);
-		c->target_rate = scale(base, gain);
+		/* Keep the rate cap independent of the per-ACK drain gain. */
+		if (!(c->flags & CUBO_RESTRICTED))
+			c->target_rate = scale(base, gain);
 		pace = cubo_bw_to_rate_bps(base, gain, in->max_pacing_rate);
 		if (c->phase == CUBO_PHASE_FAST_START && !recovery && !c->startup_guard)
 			pace = cubo_max(pace, in->current_pacing_rate);

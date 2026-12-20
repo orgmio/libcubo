@@ -1410,12 +1410,94 @@ static void test_rtt_refresh_and_timeout(void)
 	puts("[PASS] test_rtt_refresh_and_timeout");
 }
 
+static void test_ecn_drain_pacing(void)
+{
+	struct cubo_params p;
+	struct cubo_state c;
+	struct cubo_ack_out out;
+	struct cubo_ack_in in = {
+		.now_us = 1100000ULL, .srtt_us = 10000, .rs_rtt_us = 10000,
+		.mss = 1250, .cwnd = 32, .cwnd_clamp = 100000,
+		.ssthresh = CUBO_INFINITE_SSTHRESH, .is_cwnd_limited = 1,
+		.acked_sacked = 2, .packets_in_flight = 30, .ca_state = CUBO_CA_CWR,
+	};
+	cubo_u64 drain_rate;
+	cubo_u32 cap;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000ULL, 10000, 32, in.mss, 0, &p, NULL);
+	cubo_core_on_state_change(&c, CUBO_CA_CWR, in.cwnd);
+
+	/* The previous phase is older than two RTTs. Drain starts on this ACK. */
+	in.delivered = in.rs_delivered = 2;
+	in.rs_interval_us = 10000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_DRAIN);
+	ASSERT_TRUE(out.cwnd == 28);
+	cap = cubo_minmax_get(&c.max_bw) * 9U / 10U;
+	drain_rate = out.pacing_rate;
+	ASSERT_TRUE(cap && c.target_rate == cap);
+	ASSERT_TRUE(drain_rate > 1 && drain_rate < ((cubo_u64)cap << CUBO_BW_SHIFT));
+
+	/* More ACKs from that flight must not compound the drain gain. */
+	for (unsigned i = 0; i < 4; i++) {
+		in.now_us += 200;
+		in.delivered += 2;
+		in.rs_delivered += 2;
+		in.rs_interval_us += 200;
+		in.packets_in_flight -= 2;
+		in.cwnd = out.cwnd;
+		in.current_pacing_rate = out.pacing_rate;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(c.phase == CUBO_PHASE_DRAIN);
+		ASSERT_TRUE(c.target_rate == cap && out.pacing_rate == drain_rate);
+		ASSERT_TRUE(out.cwnd == 28);
+	}
+
+	in.now_us += 200;
+	in.delivered += 2;
+	in.packets_in_flight = 2;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+	ASSERT_TRUE(out.pacing_rate > drain_rate);
+
+	/* A CE without a delivery sample must not collapse pacing to 1 B/s. */
+	cubo_core_init(&c, 2000000ULL, 10000, 32, in.mss, 0, &p, NULL);
+	in.now_us = 2100000ULL;
+	in.cwnd = 32;
+	in.packets_in_flight = 30;
+	in.current_pacing_rate = 4000000;
+	in.rs_interval_us = -1;
+	in.delivered = 2;
+	in.rs_delivered = 0;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_DRAIN && !c.target_rate);
+	ASSERT_TRUE(out.pacing_rate == in.current_pacing_rate);
+	in.now_us += 1000;
+	in.delivered = in.rs_delivered = 4;
+	in.rs_interval_us = 10000;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.target_rate && out.pacing_rate > 1);
+
+	/* With excess flight, the timeout is relative to the CE, not init. */
+	in.now_us = 2119999ULL;
+	in.delivered += 2;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_DRAIN);
+	in.now_us++;
+	in.delivered += 2;
+	cubo_core_on_ack(&c, &p, &in, &out);
+	ASSERT_TRUE(c.phase == CUBO_PHASE_ACTIVE_PROBE);
+	puts("[PASS] test_ecn_drain_pacing");
+}
+
 int main(void)
 {
 	for (unsigned seed = 0; seed < 1000; seed += 100)
 		test_wan_recovery(seed);
 	test_probe_watermark_and_jitter();
 	test_rtt_refresh_and_timeout();
+	test_ecn_drain_pacing();
 	test_ecn_undo_and_wrap();
 	test_minmax_wraparound();
 	test_overlapping_delivery_samples();
