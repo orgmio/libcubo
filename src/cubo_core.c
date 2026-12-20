@@ -339,6 +339,25 @@ static void set_baseline(struct cubo_state *c, cubo_u32 rtt, cubo_u32 now)
 	c->queued = 0;
 }
 
+static bool severe_congestion(const struct cubo_state *c, const struct cubo_ack_in *in)
+{
+	return in->ca_state == CUBO_CA_CWR || in->ca_state == CUBO_CA_LOSS ||
+		c->shrink_bw ||
+		(c->round_delivered >= 32 && c->round_losses &&
+		 49U * c->round_losses >= c->round_delivered);
+}
+
+static bool low_flight_target(const struct cubo_state *c, const struct cubo_ack_in *in,
+			      cubo_u32 bdp)
+{
+	if (in->packets_in_flight <= bdp)
+		return true;
+	if (!c->candidate_us || c->candidate_us <= c->min_rtt_us)
+		return false;
+	return in->packets_in_flight <=
+		cubo_rate_to_pkts(cubo_minmax_get(&c->max_bw), c->candidate_us, in->mss);
+}
+
 /* Only a packet sent after the low-flight watermark can validate an upward shift. */
 static void observe_rtt(struct cubo_state *c, const struct cubo_ack_in *in, cubo_u32 now)
 {
@@ -351,13 +370,21 @@ static void observe_rtt(struct cubo_state *c, const struct cubo_ack_in *in, cubo
 		set_baseline(c, rtt, now);
 		return;
 	}
-	if (!(c->flags & CUBO_MEASURE) || in->ca_state >= CUBO_CA_CWR ||
+	if (!(c->flags & CUBO_MEASURE) ||
+	    (c->phase == CUBO_PHASE_REF_RTT ?
+	     (in->ca_state == CUBO_CA_CWR || in->ca_state == CUBO_CA_LOSS) :
+	     severe_congestion(c, in)) ||
 	    in->rs_losses > 0 || (cubo_s32)(in->prior_delivered - c->measure_delivered) < 0)
 		return;
 
 	c->flags &= ~CUBO_MEASURE;
 	if (rtt - c->min_rtt_us <= cubo_max(1000U, c->min_rtt_us / 20)) {
-		set_baseline(c, c->min_rtt_us, now);
+		if (in->ca_state == CUBO_CA_OPEN || c->phase == CUBO_PHASE_REF_RTT)
+			set_baseline(c, c->min_rtt_us, now);
+		return;
+	}
+	if (c->phase == CUBO_PHASE_REF_RTT) {
+		set_baseline(c, rtt, now);
 		return;
 	}
 	delta = cubo_max(rtt, c->candidate_us) - cubo_min(rtt, c->candidate_us);
@@ -410,6 +437,7 @@ static void finish_round(struct cubo_state *c, const struct cubo_ack_in *in)
 			    ((guarded || c->queued >= 2) && c->stall_rounds)) {
 				c->phase = CUBO_PHASE_DRAIN;
 				c->phase_start_us = in->now_us;
+				c->startup_guard = 0;
 			}
 		}
 		if ((high || c->round_losses) && 100ULL * d < 74ULL * bw) {
@@ -431,7 +459,8 @@ static void finish_round(struct cubo_state *c, const struct cubo_ack_in *in)
 		    (loss || c->shrink_bw || (c->queued >= 2 && 100ULL * d < 74ULL * bw))) {
 			cruise(c, in->now_us, 4);
 			c->flags |= CUBO_RESTRICTED;
-			c->target_rate = high || c->shrink_bw ? cubo_min(bw, d) : bw;
+			c->target_rate = (high && c->shrink_bw) || (c->queued >= 2 && !c->round_losses) ?
+				cubo_min(bw, d) : bw;
 			c->step = 0;
 		} else if (!c->shrink_bw) {
 			c->flags &= ~CUBO_RESTRICTED;
@@ -453,8 +482,9 @@ static cubo_u32 measure(struct cubo_state *c, const struct cubo_ack_in *in)
 		c->flags |= CUBO_FLAG_ROUND_START;
 		c->next_rtt_delivered = in->delivered;
 	}
-	if (!limited && c->phase == CUBO_PHASE_FAST_START && !in->is_cwnd_limited &&
-	    (cubo_u64)in->packets_in_flight + in->acked_sacked < in->cwnd / 4)
+	if (!limited && (c->phase == CUBO_PHASE_REF_RTT || (c->flags & CUBO_RESTORE) ||
+	    (!in->is_cwnd_limited && c->phase == CUBO_PHASE_FAST_START &&
+	     (cubo_u64)in->packets_in_flight + in->acked_sacked < in->cwnd / 4)))
 		limited = true;
 	if (limited)
 		c->flags |= CUBO_LIMITED;
@@ -493,10 +523,14 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 	cubo_u32 bdp = cubo_core_bdp_pkts(c, in->mss);
 	bool blocked = in->is_app_limited || in->is_rwnd_limited;
 	bool loss = in->ca_state >= CUBO_CA_CWR || in->rs_losses > 0;
+	bool severe = severe_congestion(c, in);
 
 	if (loss) {
-		c->candidates = c->step = 0;
-		c->flags &= ~CUBO_MEASURE;
+		c->step = 0;
+		if (severe && c->phase != CUBO_PHASE_REF_RTT) {
+			c->candidates = 0;
+			c->flags &= ~CUBO_MEASURE;
+		}
 		if (in->ca_state == CUBO_CA_CWR && c->phase == CUBO_PHASE_FAST_START) {
 			c->phase = CUBO_PHASE_DRAIN;
 			c->phase_start_us = now;
@@ -508,16 +542,21 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 	if (c->phase == CUBO_PHASE_REF_RTT) {
 		cubo_u64 timeout = cubo_max(1000ULL * p->probe_rtt_duration_ms,
 					    3ULL * cubo_max(in->srtt_us, r));
+		bool abort = in->ca_state == CUBO_CA_CWR || in->ca_state == CUBO_CA_LOSS;
 		bool done = (c->flags & DRAINED) && !(c->flags & CUBO_MEASURE);
 
-		if (loss || blocked || done || elapsed >= timeout) {
+		if (abort || blocked || done || elapsed >= timeout) {
 			if (age >= p->probe_rtt_interval_ms) {
 				c->flags |= CUBO_RETRY;
 				c->min_rtt_stamp_ms = ms - p->probe_rtt_interval_ms;
 			}
-			if (!loss)
+			if (in->ca_state != CUBO_CA_CWR)
 				c->flags |= CUBO_RESTORE;
 			c->flags &= ~CUBO_MEASURE;
+			c->next_rtt_delivered = in->delivered;
+			c->samples = c->elevated = 0;
+			c->round_delivered = c->round_losses = 0;
+			c->round_bw_hi = 0;
 			cruise(c, now, 1);
 		} else if (!(c->flags & DRAINED) && in->packets_in_flight <= 4) {
 			c->flags |= DRAINED;
@@ -525,12 +564,14 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 		}
 		return;
 	}
-	if (!r || !bw || c->phase == CUBO_PHASE_FAST_START)
+	if (c->phase == CUBO_PHASE_FAST_START)
+		return;
+	if (!r || !bw)
 		return;
 	if (c->phase == CUBO_PHASE_DRAIN || (c->flags & CUBO_DRAINING)) {
 		if (in->packets_in_flight <= bdp || elapsed >= 2ULL * r) {
 			cruise(c, now, c->step ? 1 : 4);
-			if (!loss && in->packets_in_flight <= bdp)
+			if (!severe && in->packets_in_flight <= bdp)
 				arm_measurement(c, in->delivered);
 			else if (in->packets_in_flight > bdp) {
 				c->flags |= CUBO_RESTRICTED;
@@ -539,17 +580,75 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 		}
 		return;
 	}
-	if (c->flags & CUBO_RESTRICTED)
-		return;
-	if (loss || blocked || (c->flags & CUBO_FLAG_IDLE_RESTART)) {
-		c->step = 0;
-		cruise(c, now, 1);
-		if (c->flags & CUBO_FLAG_IDLE_RESTART) {
-			c->flags &= ~CUBO_FLAG_IDLE_RESTART;
+	if (!(c->flags & (PROBING | CUBO_SKIM)) && !blocked &&
+	    !(c->flags & CUBO_FLAG_IDLE_RESTART)) {
+		if (age >= p->probe_rtt_interval_ms && !(c->flags & CUBO_SKIM_DONE) &&
+		    !(c->flags & CUBO_RESTRICTED)) {
+			c->flags &= ~CUBO_WAIT;
+			c->flags |= CUBO_SKIM | CUBO_SKIM_DONE;
+			c->phase_start_us = now;
+			return;
+		}
+		if (age >= 2ULL * p->probe_rtt_interval_ms &&
+		    in->ca_state != CUBO_CA_CWR && in->ca_state != CUBO_CA_LOSS) {
+			c->phase = CUBO_PHASE_REF_RTT;
+			c->flags &= ~(CYCLE | CUBO_MEASURE);
+			c->phase_start_us = now;
+			c->saved_cwnd = cubo_max(in->cwnd, bdp);
+			return;
+		}
+	}
+	if (c->flags & CUBO_RESTRICTED) {
+		if (!severe && !(c->flags & CUBO_MEASURE) && low_flight_target(c, in, bdp))
 			arm_measurement(c, in->delivered);
+		return;
+	}
+	if (c->flags & CUBO_SKIM) {
+		if (severe || blocked) {
+			cruise(c, now, 1);
+		} else if (elapsed >= r) {
+			cruise(c, now, 1);
+			if (low_flight_target(c, in, bdp))
+				arm_measurement(c, in->delivered);
 		}
 		return;
 	}
+	if (loss || blocked || (c->flags & CUBO_FLAG_IDLE_RESTART)) {
+		c->step = 0;
+		if (c->flags & CUBO_FLAG_IDLE_RESTART) {
+			cruise(c, now, 1);
+			c->flags &= ~CUBO_FLAG_IDLE_RESTART;
+			arm_measurement(c, in->delivered);
+			return;
+		}
+		if (blocked || (c->flags & PROBING) || !c->queued || severe ||
+		    in->ca_state != CUBO_CA_RECOVERY) {
+			cruise(c, now, 1);
+			if (!severe && !(c->flags & CUBO_MEASURE) &&
+			    (c->flags & CUBO_FLAG_ROUND_START) &&
+			    low_flight_target(c, in, bdp))
+				arm_measurement(c, in->delivered);
+			return;
+		}
+		if (!(c->flags & CUBO_MEASURE) &&
+		    (c->flags & CUBO_FLAG_ROUND_START) &&
+		    low_flight_target(c, in, bdp))
+			arm_measurement(c, in->delivered);
+	}
+	if ((c->flags & CUBO_WAIT) && !(c->flags & PROBING) &&
+	    in->ca_state == CUBO_CA_RECOVERY && c->queued && !severe &&
+	    elapsed >= (cubo_u64)c->wait_rounds * r && d &&
+	    (in->cwnd < bdp || (in->packets_in_flight <= bdp && 100ULL * d < 92ULL * bw))) {
+		/* Allow cautious 1.15x capacity recovery probe when under-utilizing under sparse loss. */
+		c->flags &= ~CUBO_WAIT;
+		c->flags |= PROBING;
+		c->phase_start_us = now;
+		c->safe_rate = bw;
+		c->probe_delivered = in->delivered;
+		return;
+	}
+	if (in->ca_state >= CUBO_CA_CWR && !(c->flags & PROBING))
+		return;
 	if (c->flags & PROBING) {
 		cubo_u32 goal = scale(c->safe_rate, probe_gain(c, p));
 		bool confirmed = elapsed <= 2ULL * r &&
@@ -583,23 +682,7 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 		c->phase_start_us = now;
 		return;
 	}
-	if (c->flags & CUBO_SKIM) {
-		if (elapsed >= r) {
-			cruise(c, now, 1);
-			if (in->packets_in_flight <= bdp)
-				arm_measurement(c, in->delivered);
-		}
-		return;
-	}
-	if (age >= p->probe_rtt_interval_ms && !(c->flags & CUBO_SKIM_DONE)) {
-		c->flags |= CUBO_SKIM | CUBO_SKIM_DONE;
-		c->phase_start_us = now;
-	} else if (age >= 2ULL * p->probe_rtt_interval_ms) {
-		c->phase = CUBO_PHASE_REF_RTT;
-		c->flags &= ~(CYCLE | CUBO_MEASURE);
-		c->phase_start_us = now;
-		c->saved_cwnd = in->cwnd;
-	} else if (elapsed >= (cubo_u64)c->wait_rounds * r && d) {
+	if (elapsed >= (cubo_u64)c->wait_rounds * r && d) {
 		c->flags &= ~CUBO_WAIT;
 		c->flags |= PROBING;
 		c->phase_start_us = now;
@@ -643,6 +726,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	cubo_u32 bw, gain, bdp, target, d, cwnd = in->cwnd;
 	cubo_u64 pace = in->current_pacing_rate;
 	bool recovery = in->ca_state >= CUBO_CA_CWR;
+	bool restored;
 	cubo_u32 refill;
 
 	observe_rtt(c, in, cubo_now_ms(in->now_us));
@@ -653,7 +737,8 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	gain = cubo_core_pacing_gain_q8(c, p, in->srtt_us);
 	refill = refill_gain(c, in, bdp);
 	target = scale(bdp, cubo_core_cwnd_gain_q8(c, p));
-	if (c->flags & CUBO_RESTORE) {
+	restored = (c->flags & CUBO_RESTORE) != 0;
+	if (restored) {
 		cwnd = cubo_min(cubo_max(c->saved_cwnd, bdp), target);
 		c->flags &= ~CUBO_RESTORE;
 	}
@@ -662,7 +747,10 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 	else if (recovery) {
 		cubo_u32 flight = cubo_min((cubo_u64)in->packets_in_flight + in->acked_sacked, U32_MAX);
 
-		cwnd = cubo_max(flight, cubo_min(cwnd, in->ssthresh));
+		if (!restored)
+			cwnd = cubo_max(flight, cubo_min(cwnd, in->ssthresh));
+		if ((c->flags & PROBING) && in->ca_state == CUBO_CA_RECOVERY && !severe_congestion(c, in))
+			cwnd = cubo_max(cwnd, cubo_min(target, scale(bdp, 333)));
 		if (in->ca_state == CUBO_CA_CWR)
 			cwnd = cubo_min(cwnd, cubo_core_ssthresh(c, p, in->cwnd, in->mss,
 							       in->srtt_us, in->ca_state));
@@ -676,7 +764,7 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 		if (c->phase == CUBO_PHASE_FAST_START)
 			cwnd = !bw || !c->fast_base_bw ? grown : cubo_max(cwnd, cubo_min(grown, target));
 		else if (bw)
-			cwnd = cubo_min(grown, target);
+			cwnd = cubo_min(grown, cubo_max(target, CUBO_MIN_CWND + 4U));
 		c->flags &= ~CUBO_FLAG_EPISODE_CUT;
 	}
 	if (bw) {
@@ -692,11 +780,17 @@ void cubo_core_on_ack(struct cubo_state *c, const struct cubo_params *p,
 			gain = c->phase == CUBO_PHASE_FAST_START ?
 				cubo_min(p->startup_gain, refill) : refill;
 		} else if (recovery)
-			gain = cubo_min(gain, 256U);
+			gain = cubo_min(gain, (c->flags & PROBING) ? 294U : 256U);
 		/* Keep the rate cap independent of the per-ACK drain gain. */
 		if (!(c->flags & CUBO_RESTRICTED))
 			c->target_rate = scale(base, gain);
 		pace = cubo_bw_to_rate_bps(base, gain, in->max_pacing_rate);
+		if ((c->flags & PROBING) && bdp < CUBO_MIN_CWND + 4U && c->min_rtt_us) {
+			cubo_u64 min_pace = cubo_cwnd_to_rate_bps(
+				cubo_max(cwnd, CUBO_MIN_CWND + 2U), in->mss,
+				c->min_rtt_us, gain, in->max_pacing_rate);
+			pace = cubo_max(pace, min_pace);
+		}
 		if (c->phase == CUBO_PHASE_FAST_START && !recovery && !c->startup_guard)
 			pace = cubo_max(pace, in->current_pacing_rate);
 	}

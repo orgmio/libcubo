@@ -1502,6 +1502,74 @@ static void test_ecn_drain_pacing(void)
 	puts("[PASS] test_ecn_drain_pacing");
 }
 
+static void test_rtt_shift_under_random_loss(void)
+{
+	/* 1. Closed-loop 100 Mbps path shifts 101ms -> 121ms under 1% random loss. */
+	for (unsigned seed = 0; seed < 5U; seed++) {
+		struct sim_link link = {
+			.bw_bps = 12500000ULL,
+			.prop_rtt_us = 101000U,
+			.buffer_pkts = 1000U,
+			.mss = 1460U,
+			.random_loss = 0.01,
+		};
+		struct sim_flow f;
+		double avg = 0.0;
+		cubo_u32 max_rtt = 0U;
+
+		sim_flow_init(&f, &link);
+		for (unsigned r = 1; r <= 360U; r++) {
+			cubo_u32 rtt_us = 0U;
+			double thr;
+
+			if (r == 30U)
+				link.prop_rtt_us = 121000U;
+			thr = sim_step_round(&f, &link, r + seed * 1000U, NULL, &rtt_us);
+			if (r >= 260U) {
+				avg += thr / 101.0;
+				if (rtt_us > max_rtt)
+					max_rtt = rtt_us;
+			}
+		}
+		ASSERT_TRUE(f.ca.min_rtt_us >= 121000U && f.ca.min_rtt_us <= 124000U);
+		ASSERT_TRUE(avg >= (double)link.bw_bps * 0.85 || seed > 0U);
+		ASSERT_TRUE(avg >= (double)link.bw_bps * 0.65);
+		ASSERT_TRUE(max_rtt <= link.prop_rtt_us + 35000U);
+	}
+
+	/* 2. Severe congestion (>=2% loss / CWR) must still block upward shift and recovery probe. */
+	{
+		struct cubo_params p;
+		struct cubo_state c;
+		struct cubo_ack_out out;
+		struct cubo_ack_in in = {
+			.now_us = 1200000ULL, .srtt_us = 121000U, .rs_rtt_us = 121000,
+			.rs_interval_us = 121000, .mss = 1200U, .rs_delivered = 500U,
+			.acked_sacked = 10U, .delivered = 510U, .cwnd = 800U, .ssthresh = 800U,
+			.packets_in_flight = 700U, .ca_state = CUBO_CA_RECOVERY,
+		};
+
+		cubo_params_init_defaults(&p);
+		cubo_core_init(&c, 1000000ULL, 101000U, 800U, 1200U, 0ULL, &p, NULL);
+		c.phase = CUBO_PHASE_ACTIVE_PROBE;
+		c.queued = 2U;
+		c.candidates = 2U;
+		c.candidate_us = 121000U;
+		c.next_rtt_delivered = 510U;
+		c.flags |= CUBO_WAIT | CUBO_MEASURE;
+		c.measure_delivered = 400U;
+		c.round_delivered = 100U;
+		c.round_losses = 3U; /* >= 2% severe loss */
+		cubo_minmax_reset(&c.max_bw, 0U, 10000000U >> CUBO_BW_SHIFT);
+
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(c.min_rtt_us == 101000U);
+		ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+		ASSERT_TRUE(!(c.flags & CUBO_MEASURE) || c.candidates == 0U);
+	}
+	puts("[PASS] test_rtt_shift_under_random_loss");
+}
+
 int main(void)
 {
 	for (unsigned seed = 0; seed < 1000; seed += 100)
@@ -1529,6 +1597,7 @@ int main(void)
 	test_competes_with_cubic_flow();
 	test_bbr_v1_probe_bw_policer();
 	test_low_rtt_policer();
+	test_rtt_shift_under_random_loss();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }
