@@ -1570,6 +1570,57 @@ static void test_rtt_shift_under_random_loss(void)
 	puts("[PASS] test_rtt_shift_under_random_loss");
 }
 
+static void test_recovery_probe_duration(void)
+{
+	struct cubo_params p;
+	struct cubo_state c, next;
+	struct cubo_ack_out out;
+	struct cubo_ack_in in = {
+		.now_us = 1100000, .srtt_us = 120000, .rs_rtt_us = 125000,
+		.rs_interval_us = 100000, .mss = 1250, .rs_delivered = 800,
+		.acked_sacked = 2, .delivered = 802, .cwnd = 800, .ssthresh = 800,
+		.packets_in_flight = 798, .ca_state = CUBO_CA_RECOVERY,
+	};
+	unsigned int i;
+
+	cubo_params_init_defaults(&p);
+	cubo_core_init(&c, 1000000, 100000, in.cwnd, in.mss, 0, &p, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	c.flags |= CUBO_WAIT;
+	c.wait_rounds = 1;
+	c.queued = 1;
+	c.next_rtt_delivered = 800;
+	cubo_minmax_reset(&c.max_bw, 0, 12500000 >> CUBO_BW_SHIFT);
+	for (i = 0; i < 100; i++) {
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(c.flags & CUBO_FLAG_PROBE_ACTIVE);
+		ASSERT_TRUE(out.pacing_rate == ((12500000ULL >> CUBO_BW_SHIFT)
+					       << CUBO_BW_SHIFT) * 294 / 256);
+		in.cwnd = out.cwnd;
+		in.delivered += 2;
+		in.now_us += 1000;
+	}
+	for (i = 0; i < 8; i++) {
+		struct cubo_ack_in ack = in;
+
+		next = c;
+		if (i)
+			ack.now_us--;
+		switch (i) {
+		case 1: ack.rs_losses = 1; break;
+		case 2: ack.ca_state = CUBO_CA_CWR; break;
+		case 3: ack.ca_state = CUBO_CA_LOSS; break;
+		case 4: ack.is_app_limited = true; break;
+		case 5: ack.is_rwnd_limited = true; break;
+		case 6: ack.ca_state = CUBO_CA_OPEN; break;
+		case 7: next.flags |= CUBO_FLAG_IDLE_RESTART; break;
+		}
+		cubo_core_on_ack(&next, &p, &ack, &out);
+		ASSERT_TRUE(!(next.flags & CUBO_FLAG_PROBE_ACTIVE));
+	}
+	puts("[PASS] test_recovery_probe_duration");
+}
+
 int main(void)
 {
 	for (unsigned seed = 0; seed < 1000; seed += 100)
@@ -1583,6 +1634,7 @@ int main(void)
 	test_fast_startup_with_random_loss();
 	test_small_startup_flight();
 	test_sparse_loss_refill();
+	test_recovery_probe_duration();
 	test_continuous_probe_saturates_bandwidth_expansion();
 	test_wan_expansion();
 	test_stable_hold_capacity(450U);

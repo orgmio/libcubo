@@ -320,6 +320,7 @@ static void cruise(struct cubo_state *c, cubo_u32 now, cubo_u8 rounds)
 	c->flags |= CUBO_WAIT;
 	c->phase_start_us = now;
 	c->wait_rounds = rounds;
+	c->recovery_probe = 0;
 	c->target_rate = cubo_minmax_get(&c->max_bw);
 }
 
@@ -613,6 +614,18 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 		}
 		return;
 	}
+	/* Recovery is a state, not a fresh loss on every ACK. Give only the
+	 * bounded recovery probe one RTT, never promote it to a regular probe.
+	 */
+	if (c->recovery_probe && (c->flags & PROBING) &&
+	    !(c->flags & CUBO_FLAG_IDLE_RESTART)) {
+		if (in->ca_state == CUBO_CA_RECOVERY && !in->rs_losses &&
+		    !severe && !blocked &&
+		    c->queued && elapsed < r)
+			return;
+		cruise(c, now, 1);
+		return;
+	}
 	if (loss || blocked || (c->flags & CUBO_FLAG_IDLE_RESTART)) {
 		c->step = 0;
 		if (c->flags & CUBO_FLAG_IDLE_RESTART) {
@@ -636,12 +649,13 @@ static void advance(struct cubo_state *c, const struct cubo_params *p,
 			arm_measurement(c, in->delivered);
 	}
 	if ((c->flags & CUBO_WAIT) && !(c->flags & PROBING) &&
-	    in->ca_state == CUBO_CA_RECOVERY && c->queued && !severe &&
+	    in->ca_state == CUBO_CA_RECOVERY && c->queued && !severe && in->rs_losses <= 0 &&
 	    elapsed >= (cubo_u64)c->wait_rounds * r && d &&
 	    (in->cwnd < bdp || (in->packets_in_flight <= bdp && 100ULL * d < 92ULL * bw))) {
 		/* Allow cautious 1.15x capacity recovery probe when under-utilizing under sparse loss. */
 		c->flags &= ~CUBO_WAIT;
 		c->flags |= PROBING;
+		c->recovery_probe = 1;
 		c->phase_start_us = now;
 		c->safe_rate = bw;
 		c->probe_delivered = in->delivered;
