@@ -82,7 +82,7 @@ struct cubo_state {
 	cubo_u32 probe_delivered, candidate_us, shrink_bw, measure_delivered;
 	cubo_u16 flags, round_delivered, round_losses;
 	cubo_u8 samples, elevated;
-	cubo_u8 phase : 5, recovery_probe : 1, rate_capped : 2;
+	cubo_u8 phase : 4, replacing : 1, recovery_probe : 1, rate_capped : 2;
 	cubo_u8 ca_state_prev;
 	cubo_u8 step : 2, stall_rounds : 3, queued : 2, startup_guard : 1;
 	cubo_u8 candidates : 2, wait_rounds : 3, policer : 1, lossy : 2;

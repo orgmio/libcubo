@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-VERSION := 0.3.6
+VERSION := 1.0.0
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 PWD  := $(CURDIR)
 
-CC       ?= gcc
-CFLAGS   := -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude
-TEST_BIN := tests/test_cubo.out
+CC ?= cc
+CXX ?= c++
 
 DKMS_NAME := libcubo
 DKMS_SRC  := /usr/src/$(DKMS_NAME)-$(VERSION)
 
-.PHONY: all module test check install dkms.conf dkms-install dkms-uninstall clean dkms-preflight
+.PHONY: all module test test-sanitize check install dkms.conf dkms-install dkms-uninstall clean dkms-preflight
 
 all: module
 
@@ -24,19 +23,19 @@ module:
 	fi
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" CUBO_VERSION="$(VERSION)" modules
 
-$(TEST_BIN): src/cubo_core.c tests/test_cubo.c include/cubo_core.h include/cubo_compat.h
-	$(CC) $(CFLAGS) src/cubo_core.c tests/test_cubo.c -o $(TEST_BIN)
+test:
+	CC="$(CC)" CXX="$(CXX)" ./tests/gate.sh
 
-test: $(TEST_BIN)
-	./$(TEST_BIN)
+test-sanitize:
+	CC="$(CC)" CXX="$(CXX)" SANITIZE=1 ./tests/gate.sh
 
-check: test
+check: test test-sanitize
 
 clean:
 	@if [ -d "$(KDIR)" ]; then \
 		$(MAKE) -C "$(KDIR)" M="$(PWD)" clean; \
 	fi
-	rm -f $(TEST_BIN) src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
+	rm -f tests/test_cubo.out src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
 	rm -rf .tmp_versions
 
 install: module
