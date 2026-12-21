@@ -51,7 +51,7 @@ static double replay(unsigned offset, bool windowed, unsigned period)
 		unsigned flight = count + losses - delivered - reported;
 
 		if (!windowed || flight < a.cwnd) {
-			credit += cubo_min(a.current_pacing_rate, RATE);
+			credit += cubo_min(a.current_pacing_rate, (cubo_u64)RATE);
 			if (credit >= RATE) {
 				credit -= RATE;
 				if ((++sent + offset * 11) % period == 0)
