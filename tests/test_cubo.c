@@ -1505,7 +1505,7 @@ static void test_ecn_drain_pacing(void)
 static void test_rtt_shift_under_random_loss(void)
 {
 	/* 1. Closed-loop 100 Mbps path shifts 101ms -> 121ms under 1% random loss. */
-	for (unsigned seed = 0; seed < 5U; seed++) {
+	for (unsigned seed = 0; seed < 10U; seed++) {
 		struct sim_link link = {
 			.bw_bps = 12500000ULL,
 			.prop_rtt_us = 101000U,
@@ -1514,7 +1514,7 @@ static void test_rtt_shift_under_random_loss(void)
 			.random_loss = 0.01,
 		};
 		struct sim_flow f;
-		double avg = 0.0;
+		double mid_avg = 0.0, late_avg = 0.0;
 		cubo_u32 max_rtt = 0U;
 
 		sim_flow_init(&f, &link);
@@ -1525,15 +1525,17 @@ static void test_rtt_shift_under_random_loss(void)
 			if (r == 30U)
 				link.prop_rtt_us = 121000U;
 			thr = sim_step_round(&f, &link, r + seed * 1000U, NULL, &rtt_us);
+			if (r >= 60U && r < 260U)
+				mid_avg += thr / 200.0;
 			if (r >= 260U) {
-				avg += thr / 101.0;
+				late_avg += thr / 101.0;
 				if (rtt_us > max_rtt)
 					max_rtt = rtt_us;
 			}
 		}
 		ASSERT_TRUE(f.ca.min_rtt_us >= 121000U && f.ca.min_rtt_us <= 124000U);
-		ASSERT_TRUE(avg >= (double)link.bw_bps * 0.85 || seed > 0U);
-		ASSERT_TRUE(avg >= (double)link.bw_bps * 0.65);
+		ASSERT_TRUE(mid_avg >= (double)link.bw_bps * 0.90);
+		ASSERT_TRUE(late_avg >= (double)link.bw_bps * 0.92);
 		ASSERT_TRUE(max_rtt <= link.prop_rtt_us + 35000U);
 	}
 
@@ -1621,6 +1623,577 @@ static void test_recovery_probe_duration(void)
 	puts("[PASS] test_recovery_probe_duration");
 }
 
+static void test_no_slowdown_under_recovery_and_rtt_shift(void)
+{
+	struct cubo_params p;
+	struct cubo_state c;
+	struct cubo_ack_out out;
+
+	cubo_params_init_defaults(&p);
+
+	/*
+	 * 1. Stale saved_cwnd in continuous recovery must not collapse cwnd,
+	 *    while CWR and active contraction must still cut without a BDP floor.
+	 */
+	cubo_core_init(&c, 1000000ULL, 100000U, 20U, 1460U, 0ULL, &p, NULL);
+	c.phase = CUBO_PHASE_ACTIVE_PROBE;
+	cubo_minmax_reset(&c.max_bw, 0U, 12500000U >> CUBO_BW_SHIFT);
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 20U, 1460U, 100000U, CUBO_CA_RECOVERY) == 20U);
+	ASSERT_TRUE(!(c.flags & CUBO_FLAG_EPISODE_CUT));
+	/* After cwnd grows to 1200 in recovery, a delayed RTT shift must cut from 1200, not 20. */
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 1200U, 1460U, 121000U, CUBO_CA_RECOVERY) == 1080U);
+	/* Same episode does not double-cut, and non-contracting recovery respects BDP floor. */
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 1080U, 1460U, 121000U, CUBO_CA_RECOVERY) == 1080U);
+	c.flags &= ~CUBO_FLAG_EPISODE_CUT;
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 900U, 1460U, 121000U, CUBO_CA_RECOVERY) == 900U);
+	/* Must-backoff boundary: ECN/CWR and active contraction still cut by 10%. */
+	c.flags &= ~CUBO_FLAG_EPISODE_CUT;
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 900U, 1460U, 121000U, CUBO_CA_CWR) == 810U);
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 810U, 1460U, 121000U, CUBO_CA_CWR) == 810U);
+	c.flags &= ~CUBO_FLAG_EPISODE_CUT;
+	c.shrink_bw = 6000000U >> CUBO_BW_SHIFT;
+	ASSERT_TRUE(cubo_core_ssthresh(&c, &p, 900U, 1460U, 121000U, CUBO_CA_RECOVERY) == 810U);
+
+	/*
+	 * 2. Self-throttled CUBO_RESTRICTED echo must not trigger ping-pong
+	 *    contraction, whereas two genuine unthrottled low rounds still shrink.
+	 */
+	{
+		struct cubo_ack_in in = {
+			.now_us = 1100000ULL, .srtt_us = 121000U, .rs_rtt_us = 121000,
+			.rs_interval_us = 100000, .mss = 1250U, .rs_delivered = 400U,
+			.acked_sacked = 400U, .delivered = 400U, .prior_delivered = 0U,
+			.cwnd = 1200U, .cwnd_clamp = 100000U, .ssthresh = CUBO_INFINITE_SSTHRESH,
+			.packets_in_flight = 800U, .ca_state = CUBO_CA_OPEN, .is_cwnd_limited = 1,
+		};
+
+		cubo_core_init(&c, 1000000ULL, 100000U, 1200U, in.mss, 0ULL, &p, NULL);
+		c.phase = CUBO_PHASE_ACTIVE_PROBE;
+		c.queued = 2U;
+		cubo_minmax_reset(&c.max_bw, 0U, 10000000U >> CUBO_BW_SHIFT);
+
+		/* Round 1: brief dip to 50% (5M vs 10M) arms shrink_bw & CUBO_RESTRICTED. */
+		cubo_core_on_ack(&c, &p, &in, &out);
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 800U;
+		in.rs_delivered = 800U;
+		in.acked_sacked = 800U;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE((c.flags & CUBO_RESTRICTED) && c.rate_capped == 2U);
+
+		/* Round 2: in-flight full-rate round (10M) arrives and clears restriction. */
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 400U;
+		in.rs_delivered = 400U;
+		in.acked_sacked = 400U;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(!(c.flags & CUBO_RESTRICTED) && !c.shrink_bw);
+
+		/* Round 3: 1-RTT delayed echo of our own 5M throttle arrives; must not re-lock! */
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 800U;
+		in.rs_delivered = 800U;
+		in.acked_sacked = 800U;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(!(c.flags & CUBO_RESTRICTED) && !c.shrink_bw);
+		ASSERT_TRUE(cubo_core_bw_bps(&c) == 10000000ULL);
+
+		/* Must-backoff boundary: two genuine unthrottled 5M rounds still shrink max_bw. */
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 400U;
+		in.rs_delivered = 400U;
+		in.acked_sacked = 400U;
+		cubo_core_on_ack(&c, &p, &in, &out); /* finishes 800-pkt round, rate_capped -> 0 */
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 400U;
+		cubo_core_on_ack(&c, &p, &in, &out); /* finishes 1st low round -> shrink_bw */
+		ASSERT_TRUE(c.shrink_bw != 0U);
+		in.now_us += 100000ULL;
+		in.prior_delivered = in.delivered;
+		in.delivered += 400U;
+		cubo_core_on_ack(&c, &p, &in, &out); /* finishes 2nd low round -> resets max_bw */
+		ASSERT_TRUE(!c.shrink_bw && !(c.flags & CUBO_RESTRICTED));
+		ASSERT_TRUE(cubo_core_bw_bps(&c) <= 5100000ULL);
+	}
+
+	/*
+	 * 3. Must-backoff boundaries for recovery_probe: deep queue (> 1.5x min_rtt)
+	 *    and policer paths must not trigger recovery_probe.
+	 */
+	{
+		struct cubo_ack_in in = {
+			.now_us = 1500000ULL, .srtt_us = 160000U, .rs_rtt_us = 160000,
+			.rs_interval_us = 100000, .mss = 1250U, .rs_delivered = 700U,
+			.acked_sacked = 10U, .delivered = 710U, .cwnd = 1000U, .ssthresh = 1000U,
+			.packets_in_flight = 900U, .ca_state = CUBO_CA_RECOVERY,
+		};
+
+		cubo_core_init(&c, 1000000ULL, 100000U, 1000U, in.mss, 0ULL, &p, NULL);
+		c.phase = CUBO_PHASE_ACTIVE_PROBE;
+		c.flags |= CUBO_WAIT;
+		c.wait_rounds = 1U;
+		c.queued = 2U;
+		c.next_rtt_delivered = 710U;
+		cubo_minmax_reset(&c.max_bw, 0U, 12500000U >> CUBO_BW_SHIFT);
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+
+		in.srtt_us = 120000U;
+		in.rs_rtt_us = 120000;
+		c.policer = 1U;
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+	}
+
+	/*
+	 * 4. Long-run closed-loop check: +12% (dead zone) and +24% elevated RTT
+	 *    under 1% and 2% random loss with periodic dips (keeping min_rtt=50ms)
+	 *    must sustain >= 94% utilization without decaying over time.
+	 */
+	{
+		const struct {
+			cubo_u32 elevated_us;
+			double   loss;
+		} cases[3] = {
+			{ 6000U, 0.01 },
+			{ 12000U, 0.01 },
+			{ 12000U, 0.02 },
+		};
+		for (unsigned idx = 0; idx < 3U; idx++) {
+			struct sim_link link = {
+				.bw_bps = 12500000ULL,
+				.prop_rtt_us = 50000U,
+				.buffer_pkts = 500U,
+				.mss = 1460U,
+				.random_loss = cases[idx].loss,
+			};
+			struct sim_flow f;
+			double early_avg = 0.0, late_avg = 0.0;
+
+			sim_flow_init(&f, &link);
+			for (unsigned r = 1; r <= 400U; r++) {
+				double thr;
+
+				link.prop_rtt_us = (r >= 30U && (r % 50U) != 0U) ?
+					(50000U + cases[idx].elevated_us) : 50000U;
+				thr = sim_step_round(&f, &link, r + idx * 500U, NULL, NULL);
+				if (r >= 100U && r < 200U)
+					early_avg += thr / 100.0;
+				if (r >= 300U)
+					late_avg += thr / 101.0;
+			}
+			ASSERT_TRUE(early_avg >= (double)link.bw_bps * 0.94);
+			ASSERT_TRUE(late_avg >= (double)link.bw_bps * 0.94);
+			ASSERT_TRUE(late_avg >= early_avg * 0.96);
+		}
+	}
+
+	puts("[PASS] test_no_slowdown_under_recovery_and_rtt_shift");
+}
+
+/*
+ * Packet-level event-driven Linux TCP simulator:
+ * eliminates round-simulator blind spots (stateless queue, inflight reset to 0,
+ * and zero-cost retransmissions) by modeling a persistent FIFO bottleneck,
+ * continuous in-flight pacing, retransmissions consuming pacing budget, and
+ * Linux tcp_rate.c interval_us = max(snd_us, ack_us).
+ */
+struct pkt_sim_slot {
+	cubo_u32 seq;
+	cubo_u64 tx_us;
+	cubo_u64 first_tx_us;
+	cubo_u32 prior_delivered;
+	cubo_u64 prior_deliv_us;
+	cubo_u64 ack_us;
+	cubo_u8  lost;
+	cubo_u8  retrans;
+	cubo_u8  acked;
+};
+
+#define PKT_SIM_RING_SZ 32768U
+static struct pkt_sim_slot pkt_sim_ring[PKT_SIM_RING_SZ];
+
+static cubo_u32 pkt_sim_hash(cubo_u32 a, cubo_u32 b)
+{
+	cubo_u32 h = a * 747796405U + b * 2891336453U + 1U;
+
+	h ^= h >> 16;
+	h *= 0x7feb352dU;
+	h ^= h >> 15;
+	return h;
+}
+
+static void run_packet_level_case(const char *label, cubo_u64 bw_bps,
+				  cubo_u32 prop_rtt_us, cubo_u32 extra_rtt_us,
+				  double busy_s, double quiet_s,
+				  double shift_at_s, cubo_u32 buf_pkts,
+				  double loss_p, double duration_s,
+				  double min_steady_frac, double min_ratio_last_first,
+				  cubo_u32 max_srtt_us, cubo_u32 expect_min_rtt_lo,
+				  cubo_u32 expect_min_rtt_hi)
+{
+	struct cubo_state ca;
+	struct cubo_params params;
+	const cubo_u32 mss = 1460U;
+	cubo_u64 start_us = 1000000ULL;
+	cubo_u64 now_us = start_us;
+	cubo_u64 end_us = start_us + (cubo_u64)(duration_s * 1e6);
+	cubo_u64 shift_us = start_us + (cubo_u64)(shift_at_s * 1e6);
+	cubo_u64 period_us = (cubo_u64)((busy_s + quiet_s) * 1e6);
+	cubo_u64 quiet_us = (cubo_u64)(quiet_s * 1e6);
+	cubo_u64 pace = 0ULL;
+	cubo_u32 cwnd = 10U;
+	cubo_u32 ssthresh = CUBO_INFINITE_SSTHRESH;
+	cubo_u32 srtt_us = prop_rtt_us;
+	cubo_u32 peak_srtt_us = prop_rtt_us;
+	cubo_u8 ca_state = CUBO_CA_OPEN;
+
+	cubo_u32 next_seq = 1U, head_seq = 1U, high_seq = 0U;
+	cubo_u32 delivered = 0U, inflight = 0U, retrans_needed = 0U;
+	cubo_u64 delivered_mstamp = now_us, first_tx_mstamp = now_us;
+	cubo_u64 next_tx_us = now_us, bottleneck_free_us = now_us;
+	double pkt_ser_us = (double)mss * 1e6 / (double)bw_bps;
+	cubo_u64 max_q_us = (cubo_u64)((double)buf_pkts * pkt_ser_us);
+
+	cubo_u64 seg_bytes[5] = { 0 };
+	cubo_u64 seg_dur = (end_us - start_us) / 5ULL;
+	double seg_mbps[5];
+	double cap_mbps = (double)bw_bps * 8.0 / 1e6;
+	double min_steady = 1e9;
+	int i;
+
+	cubo_params_init_defaults(&params);
+	cubo_core_init(&ca, now_us, srtt_us, cwnd, mss, 0ULL, &params, &pace);
+
+	while (now_us < end_us) {
+		cubo_u64 next_ack_us = ~0ULL;
+		cubo_u32 s;
+
+		for (s = head_seq; s < next_seq && s - head_seq <= 4096U; s++) {
+			struct pkt_sim_slot *pk = &pkt_sim_ring[s & (PKT_SIM_RING_SZ - 1U)];
+
+			if (!pk->acked && pk->ack_us < next_ack_us)
+				next_ack_us = pk->ack_us;
+		}
+
+		if (inflight < cwnd && (next_seq - head_seq) < (PKT_SIM_RING_SZ - 16U) &&
+		    next_tx_us <= next_ack_us) {
+			struct pkt_sim_slot *pk = &pkt_sim_ring[next_seq & (PKT_SIM_RING_SZ - 1U)];
+			cubo_u32 cur_prop = prop_rtt_us;
+			cubo_u64 gap;
+
+			now_us = next_tx_us;
+			if (inflight == 0U) {
+				first_tx_mstamp = now_us;
+				delivered_mstamp = now_us;
+			}
+			pk->seq = next_seq;
+			pk->tx_us = now_us;
+			pk->first_tx_us = first_tx_mstamp;
+			pk->prior_delivered = delivered;
+			pk->prior_deliv_us = delivered_mstamp;
+			pk->acked = 0;
+			pk->lost = 0;
+			pk->retrans = retrans_needed > 0U ? 1 : 0;
+			if (retrans_needed > 0U)
+				retrans_needed--;
+
+			if (period_us > 0ULL) {
+				cubo_u64 phase_t = (now_us - start_us) % period_us;
+				if (phase_t >= quiet_us)
+					cur_prop += extra_rtt_us;
+			} else if (now_us >= shift_us) {
+				cur_prop += extra_rtt_us;
+			}
+
+			if (bottleneck_free_us < now_us)
+				bottleneck_free_us = now_us;
+			if (bottleneck_free_us - now_us > max_q_us) {
+				pk->lost = 1;
+				pk->ack_us = now_us + srtt_us + (cubo_u64)(3.0 * pkt_ser_us);
+			} else {
+				bottleneck_free_us += (cubo_u64)(pkt_ser_us + 0.5);
+				if (loss_p > 0.0 &&
+				    (pkt_sim_hash(next_seq, 777U) % 1000000U) <
+				    (cubo_u32)(loss_p * 1000000.0 + 0.5)) {
+					pk->lost = 1;
+					pk->ack_us = bottleneck_free_us + cur_prop +
+						(cubo_u64)(3.0 * pkt_ser_us);
+				} else {
+					pk->ack_us = bottleneck_free_us + cur_prop;
+				}
+			}
+
+			next_seq++;
+			inflight++;
+			gap = (cubo_u64)((double)mss * 1e6 / (double)(pace > 0ULL ? pace : 1ULL));
+			next_tx_us = now_us + (gap > 0ULL ? gap : 1ULL);
+		} else if (next_ack_us != ~0ULL) {
+			cubo_u32 acked_cnt = 0U, lost_cnt = 0U;
+			cubo_u32 last_prior_deliv = delivered;
+			cubo_u64 last_prior_us = delivered_mstamp;
+			cubo_u64 last_tx_us = next_ack_us, last_first_tx_us = next_ack_us;
+			cubo_s32 sample_rtt = -1;
+			cubo_u64 cutoff = next_ack_us + (cubo_u64)pkt_ser_us;
+			struct cubo_ack_in in;
+			struct cubo_ack_out out;
+
+			now_us = next_ack_us;
+			for (s = head_seq; s < next_seq && s - head_seq <= 4096U; s++) {
+				struct pkt_sim_slot *pk = &pkt_sim_ring[s & (PKT_SIM_RING_SZ - 1U)];
+
+				if (pk->acked || pk->ack_us > cutoff)
+					continue;
+				if (pk->ack_us > now_us)
+					now_us = pk->ack_us;
+				pk->acked = 1;
+				if (inflight > 0U)
+					inflight--;
+				if (pk->lost) {
+					lost_cnt++;
+					retrans_needed++;
+				} else {
+					acked_cnt++;
+					delivered++;
+					delivered_mstamp = now_us;
+					first_tx_mstamp = pk->tx_us;
+					last_prior_deliv = pk->prior_delivered;
+					last_prior_us = pk->prior_deliv_us;
+					last_tx_us = pk->tx_us;
+					last_first_tx_us = pk->first_tx_us;
+					if (!pk->retrans) {
+						int b = (int)((now_us - start_us) / seg_dur);
+						sample_rtt = (cubo_s32)(now_us - pk->tx_us);
+						if (b >= 0 && b < 5)
+							seg_bytes[b] += mss;
+					}
+				}
+			}
+			while (head_seq < next_seq &&
+			       pkt_sim_ring[head_seq & (PKT_SIM_RING_SZ - 1U)].acked)
+				head_seq++;
+
+			if (sample_rtt > 0) {
+				srtt_us = (srtt_us * 7U + (cubo_u32)sample_rtt) / 8U;
+				if (now_us >= start_us + seg_dur && srtt_us > peak_srtt_us)
+					peak_srtt_us = srtt_us;
+			}
+
+			if (lost_cnt > 0U) {
+				if (ca_state != CUBO_CA_RECOVERY) {
+					ssthresh = cubo_core_ssthresh(&ca, &params, cwnd,
+								      mss, srtt_us, ca_state);
+					cubo_core_on_state_change(&ca, CUBO_CA_RECOVERY, cwnd);
+					ca_state = CUBO_CA_RECOVERY;
+					high_seq = next_seq;
+				}
+			} else if (ca_state == CUBO_CA_RECOVERY && head_seq >= high_seq) {
+				cubo_core_on_state_change(&ca, CUBO_CA_OPEN, cwnd);
+				ca_state = CUBO_CA_OPEN;
+			}
+
+			memset(&in, 0, sizeof(in));
+			in.now_us = now_us;
+			in.current_pacing_rate = pace;
+			in.delivered = delivered;
+			in.prior_delivered = last_prior_deliv;
+			if (acked_cnt > 0U) {
+				cubo_u64 ack_us = now_us - last_prior_us;
+				cubo_u64 snd_us = last_tx_us >= last_first_tx_us ?
+					(last_tx_us - last_first_tx_us) : 0ULL;
+				cubo_u64 iv = snd_us > ack_us ? snd_us : ack_us;
+
+				in.rs_delivered = delivered - last_prior_deliv;
+				in.rs_interval_us = iv > 0ULL ? (cubo_s32)iv : -1;
+			} else {
+				in.rs_interval_us = -1;
+			}
+			in.rs_rtt_us = sample_rtt;
+			in.rs_losses = (cubo_s32)lost_cnt;
+			in.acked_sacked = acked_cnt;
+			in.srtt_us = srtt_us;
+			in.mss = mss;
+			in.cwnd = cwnd;
+			in.cwnd_clamp = 1000000U;
+			in.ssthresh = ssthresh;
+			in.packets_in_flight = inflight;
+			in.ca_state = ca_state;
+			in.is_cwnd_limited = (inflight + acked_cnt >= cwnd) ? 1 : 0;
+
+			cubo_core_on_ack(&ca, &params, &in, &out);
+			cwnd = out.cwnd;
+			pace = out.pacing_rate;
+			if (next_tx_us < now_us)
+				next_tx_us = now_us;
+		} else {
+			break;
+		}
+	}
+
+	for (i = 0; i < 5; i++) {
+		seg_mbps[i] = (double)seg_bytes[i] * 8.0 / (double)seg_dur;
+		if (i >= 1 && seg_mbps[i] < min_steady)
+			min_steady = seg_mbps[i];
+	}
+
+	printf("[PASS] pkt_sim %s (seg=%.1f/%.1f/%.1f/%.1f/%.1f Mbps, peak_srtt=%.1f ms, min_rtt=%.1f ms)\n",
+	       label, seg_mbps[0], seg_mbps[1], seg_mbps[2], seg_mbps[3], seg_mbps[4],
+	       (double)peak_srtt_us / 1000.0, (double)ca.min_rtt_us / 1000.0);
+
+	ASSERT_TRUE(min_steady >= cap_mbps * min_steady_frac);
+	ASSERT_TRUE(seg_mbps[4] >= seg_mbps[1] * min_ratio_last_first);
+	ASSERT_TRUE(peak_srtt_us <= max_srtt_us);
+	if (expect_min_rtt_lo > 0U)
+		ASSERT_TRUE(ca.min_rtt_us >= expect_min_rtt_lo &&
+			    ca.min_rtt_us <= expect_min_rtt_hi);
+}
+
+static void test_packet_level_no_slowdown(void)
+{
+	/* Busy/quiet RTT wave (25s +12ms / 1s dip to 50ms) across 0%, 1%, 2% loss over 60s. */
+	run_packet_level_case("50ms+12ms_wave/0%", 12500000ULL, 50000U, 12000U,
+			      25.0, 1.0, 0.0, 500U, 0.0, 60.0,
+			      0.94, 0.96, 130000U, 0U, 0U);
+	run_packet_level_case("50ms+12ms_wave/1%", 12500000ULL, 50000U, 12000U,
+			      25.0, 1.0, 0.0, 500U, 0.01, 60.0,
+			      0.92, 0.95, 130000U, 0U, 0U);
+	run_packet_level_case("50ms+12ms_wave/2%", 12500000ULL, 50000U, 12000U,
+			      25.0, 1.0, 0.0, 500U, 0.02, 60.0,
+			      0.88, 0.94, 130000U, 0U, 0U);
+	/* Permanent 100ms -> 125ms path RTT shift at t=5s under 1% random loss over 60s. */
+	run_packet_level_case("100->125ms_shift/1%", 12500000ULL, 100000U, 25000U,
+			      0.0, 0.0, 5.0, 500U, 0.01, 60.0,
+			      0.87, 0.96, 165000U, 124000U, 128000U);
+}
+
+static void test_recovery_policy_grid_invariants(void)
+{
+	/*
+	 * Scan (rtt_ratio, congestion_mode) in continuous-inflight RECOVERY to
+	 * ensure zero dead zones in sparse loss (100%..145% RTT) and strict
+	 * backoff on deep queues (>150% RTT), >=2% loss, CWR, LOSS, policer,
+	 * and active contraction.
+	 */
+	static const cubo_u32 allow_pct[] = {
+		100U, 104U, 108U, 110U, 112U, 114U, 116U, 120U, 125U, 135U, 145U
+	};
+	static const cubo_u32 deep_pct[] = { 155U, 175U, 200U, 300U };
+	static const cubo_u32 backoff_pct[] = { 106U, 112U, 125U };
+	struct cubo_params p;
+	const cubo_u64 bw_bps = 10000000ULL;
+	const cubo_u32 bw_64 = (cubo_u32)(bw_bps >> CUBO_BW_SHIFT);
+	const cubo_u32 min_rtt = 100000U;
+	size_t i;
+
+	cubo_params_init_defaults(&p);
+
+	/* 1. Sparse loss (< 2%) across 100%..145% RTT must never stall at <= 1.0x. */
+	for (i = 0; i < sizeof(allow_pct) / sizeof(allow_pct[0]); i++) {
+		cubo_u32 rtt = min_rtt * allow_pct[i] / 100U;
+		struct cubo_state c;
+		struct cubo_ack_out out;
+		struct cubo_ack_in in = {
+			.now_us = 1500000ULL, .srtt_us = rtt, .rs_rtt_us = (cubo_s32)rtt,
+			.rs_interval_us = (cubo_s32)min_rtt, .mss = 1250U,
+			.rs_delivered = 784U, /* 9.8 MB/s = 98% of bw */
+			.acked_sacked = 10U, .delivered = 810U,
+			.cwnd = 1000U, .ssthresh = 1000U,
+			.packets_in_flight = 960U, /* 1.2x BDP continuous flight */
+			.ca_state = CUBO_CA_RECOVERY,
+		};
+
+		cubo_core_init(&c, 1000000ULL, min_rtt, 1000U, in.mss, 0ULL, &p, NULL);
+		c.phase = CUBO_PHASE_ACTIVE_PROBE;
+		c.flags |= CUBO_WAIT;
+		c.wait_rounds = 4U;
+		c.next_rtt_delivered = 810U;
+		c.lossy = allow_pct[i] <= 115U ? 2U : 0U;
+		c.queued = allow_pct[i] > 115U ? 2U : 0U;
+		c.round_delivered = 400U;
+		c.round_losses = 4U; /* 1% sparse loss */
+		cubo_minmax_reset(&c.max_bw, 0U, bw_64);
+
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(out.pacing_rate > ((cubo_u64)bw_64 << CUBO_BW_SHIFT));
+	}
+
+	/* 2. Deep queue (> 150% min_rtt) must block speculative recovery_probe. */
+	for (i = 0; i < sizeof(deep_pct) / sizeof(deep_pct[0]); i++) {
+		cubo_u32 rtt = min_rtt * deep_pct[i] / 100U;
+		struct cubo_state c;
+		struct cubo_ack_out out;
+		struct cubo_ack_in in = {
+			.now_us = 1500000ULL, .srtt_us = rtt, .rs_rtt_us = (cubo_s32)rtt,
+			.rs_interval_us = (cubo_s32)min_rtt, .mss = 1250U,
+			.rs_delivered = 784U, .acked_sacked = 10U, .delivered = 810U,
+			.cwnd = 1000U, .ssthresh = 1000U, .packets_in_flight = 960U,
+			.ca_state = CUBO_CA_RECOVERY,
+		};
+
+		cubo_core_init(&c, 1000000ULL, min_rtt, 1000U, in.mss, 0ULL, &p, NULL);
+		c.phase = CUBO_PHASE_ACTIVE_PROBE;
+		c.flags |= CUBO_WAIT;
+		c.wait_rounds = 1U;
+		c.next_rtt_delivered = 810U;
+		c.queued = 2U;
+		c.round_delivered = 400U;
+		c.round_losses = 4U;
+		cubo_minmax_reset(&c.max_bw, 0U, bw_64);
+
+		cubo_core_on_ack(&c, &p, &in, &out);
+		ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+		ASSERT_TRUE(out.pacing_rate <= ((cubo_u64)bw_64 << CUBO_BW_SHIFT));
+	}
+
+	/* 3. Severe loss (>=2%), CWR, LOSS, policer (>5% RTT), shrink_bw must back off. */
+	for (i = 0; i < sizeof(backoff_pct) / sizeof(backoff_pct[0]); i++) {
+		cubo_u32 rtt = min_rtt * backoff_pct[i] / 100U;
+		unsigned mode;
+
+		for (mode = 0U; mode < 5U; mode++) {
+			struct cubo_state c;
+			struct cubo_ack_out out;
+			struct cubo_ack_in in = {
+				.now_us = 1500000ULL, .srtt_us = rtt, .rs_rtt_us = (cubo_s32)rtt,
+				.rs_interval_us = (cubo_s32)min_rtt, .mss = 1250U,
+				.rs_delivered = 784U, .acked_sacked = 10U, .delivered = 810U,
+				.cwnd = 1000U, .ssthresh = 1000U, .packets_in_flight = 960U,
+				.ca_state = CUBO_CA_RECOVERY,
+			};
+
+			cubo_core_init(&c, 1000000ULL, min_rtt, 1000U, in.mss, 0ULL, &p, NULL);
+			c.phase = CUBO_PHASE_ACTIVE_PROBE;
+			c.flags |= CUBO_WAIT;
+			c.wait_rounds = 1U;
+			c.next_rtt_delivered = 810U;
+			c.queued = backoff_pct[i] > 115U ? 2U : 0U;
+			c.lossy = backoff_pct[i] <= 115U ? 1U : 0U;
+			c.round_delivered = 400U;
+			c.round_losses = 4U;
+			cubo_minmax_reset(&c.max_bw, 0U, bw_64);
+
+			switch (mode) {
+			case 0U: c.round_losses = 10U; break; /* 2.5% >= 2% severe loss */
+			case 1U: in.ca_state = CUBO_CA_CWR; break;
+			case 2U: in.ca_state = CUBO_CA_LOSS; break;
+			case 3U: c.policer = 1U; break;
+			case 4U: c.shrink_bw = bw_64 / 2U; break;
+			}
+
+			cubo_core_on_ack(&c, &p, &in, &out);
+			ASSERT_TRUE(!(c.flags & CUBO_FLAG_PROBE_ACTIVE));
+			ASSERT_TRUE(out.pacing_rate <= ((cubo_u64)bw_64 << CUBO_BW_SHIFT));
+		}
+	}
+
+	puts("[PASS] test_recovery_policy_grid_invariants");
+}
+
 int main(void)
 {
 	for (unsigned seed = 0; seed < 1000; seed += 100)
@@ -1650,6 +2223,9 @@ int main(void)
 	test_bbr_v1_probe_bw_policer();
 	test_low_rtt_policer();
 	test_rtt_shift_under_random_loss();
+	test_no_slowdown_under_recovery_and_rtt_shift();
+	test_packet_level_no_slowdown();
+	test_recovery_policy_grid_invariants();
 	printf("All libcubo tests passed!\n");
 	return 0;
 }
