@@ -40,14 +40,15 @@ sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw cubo
 for ns in "$client" "$router" "$server"; do
     ip netns add "$ns"
     namespaces+=("$ns")
-    ip -n "$ns" link set lo up
+    ip -n "$ns" link set dev lo up
 done
 # Create both veth pairs in their destination namespaces.
 ip -n "$router" link add left type veth peer name tx netns "$client"
 ip -n "$router" link add right type veth peer name rx netns "$server"
 configure() {
     ip -n "$1" addr add "$3/24" dev "$2"
-    ip -n "$1" link set "$2" up
+    # Without dev, iproute2 parses tx as an abbreviation of txqueuelen.
+    ip -n "$1" link set dev "$2" up
     ip netns exec "$1" ethtool -K "$2" tso off gso off gro off
 }
 configure "$client" tx 10.200.1.2
