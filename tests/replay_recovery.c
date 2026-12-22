@@ -1,180 +1,289 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Independent recovery feedback replay. See docs/FLOW.md for assumptions. */
+#include "cubo_core.h"
 #include <assert.h>
 #include <stdio.h>
-#include "cubo_core.h"
 
-_Static_assert(sizeof(struct cubo_state) <= 88, "TCP private state overflow");
-
-enum {
-	MSS = 1400, RATE = 14000000, TICK_US = 100, DELAY = 1120,
-	SLICE = 200000, SLICES = 6,
-};
-
-static void init(struct cubo_state *c, const struct cubo_params *p)
+static struct cubo_state s;
+static struct cubo_input a;
+static struct cubo_output o;
+static void tick(void)
 {
-	cubo_core_init(c, 1000, 100000, 2500, MSS, 0, p, NULL);
-	cubo_minmax_reset(&c->max_bw, 0, RATE >> CUBO_BW_SHIFT);
-	c->phase = CUBO_PHASE_ACTIVE_PROBE;
-	c->flags |= CUBO_WAIT;
-	c->wait_rounds = 4;
+	a.sample_lost = a.lost;
+	a.pacing_rate = o.pacing_rate;
+	a.now += 100000;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+}
+static void reset(void)
+{
+	a = (struct cubo_input){.acked = 800,
+				.sample = 800,
+				.mss = 1250,
+				.rtt = 100000,
+				.srtt = 100000,
+				.ack_span = 100000,
+				.cwnd = 1000,
+				.inflight = 800};
+	o = (struct cubo_output){0};
+	cubo_init(&s, &a);
+	tick();
+}
+static void loss_budget(void)
+{
+	/* The same 800-packet offer, first with random loss and then
+	 * with queue growth. Cross a complete peak-history window. */
+	reset();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	a.sample = a.acked = 400;
+	a.lost = 400;
+	for (int i = 0; i < 20; ++i) {
+		tick();
+		assert(s.phase == CRUISE && o.bandwidth == 156250);
+		assert(o.compensated && o.pacing_rate == 10000000);
+	}
+	a.rtt = 140000;
+	tick();
+	tick();
+	assert(s.phase == DRAIN && s.suspect == 78125 && o.bandwidth == 156250);
+	tick();
+	assert(s.phase == CRUISE && o.bandwidth == 82031);
 }
 
-/* At most one packet per tick. Every Nth transmission costs pacing
- * credit but contributes no delivery. No queue or application stalls.
- * First isolate pacing with a sliding delivery sample. Then also delay
- * ACKs by a full RTT and enforce the returned congestion window.
- */
-static double replay(unsigned offset, bool windowed, unsigned period)
+static void physical_delivery(void)
 {
-	struct cubo_params p;
-	struct cubo_state c;
-	struct cubo_ack_in a = {
-		.mss = MSS, .cwnd = 2500, .ssthresh = 2500,
-		.ca_state = CUBO_CA_RECOVERY, .srtt_us = DELAY * TICK_US,
-		.rs_rtt_us = DELAY * TICK_US, .rs_interval_us = DELAY * TICK_US,
-		.current_pacing_rate = RATE,
-	};
-	struct cubo_ack_out out;
-	struct flight {
-		unsigned prior, count, losses;
-	} ring[DELAY + 1] = {0};
-	unsigned sent = 0, count = 0, losses = 0, reported = 0, last = 0;
-	unsigned delivered = 0, credit = 0;
-	double worst = 112;
-
-	cubo_params_init_defaults(&p);
-	init(&c, &p);
-	printf("%s/%u %u", windowed ? "window" : "pacing", period, offset);
-	for (unsigned i = 1; i <= SLICES * SLICE; i++) {
-		struct flight old = ring[(i + 1) % (DELAY + 1)];
-		unsigned flight = count + losses - delivered - reported;
-
-		if (!windowed || flight < a.cwnd) {
-			credit += cubo_min(a.current_pacing_rate, (cubo_u64)RATE);
-			if (credit >= RATE) {
-				credit -= RATE;
-				if ((++sent + offset * 11) % period == 0)
-					losses++;
-				else
-					count++;
-			}
-		}
-		ring[i % (DELAY + 1)] = (struct flight){ delivered, count, losses };
-		delivered = windowed ? old.count : count;
-		if (i > DELAY && (delivered >= a.delivered + 10 ||
-				  (windowed && delivered > a.delivered && a.cwnd <= 10))) {
-			unsigned total = windowed ? old.losses : losses;
-
-			a.now_us = i * TICK_US;
-			a.prior_delivered = windowed ? old.prior : old.count;
-			a.acked_sacked = delivered - a.delivered;
-			a.delivered = delivered;
-			a.rs_delivered = delivered - a.prior_delivered;
-			a.packets_in_flight = windowed ? sent - delivered - total : a.rs_delivered;
-			a.rs_losses = total - reported;
-			reported = total;
-			cubo_core_on_ack(&c, &p, &a, &out);
-			a.cwnd = out.cwnd;
-			a.current_pacing_rate = out.pacing_rate;
-		}
-		if (!(i % SLICE)) {
-			double mbps = (delivered - last) * MSS * 8.0 / (SLICE * TICK_US);
-
-			printf(" %.2f", mbps);
-			worst = cubo_min(worst, mbps);
-			last = delivered;
-		}
+	/* 15% loss, exactly 1.10 R. Two complete history windows. */
+	reset();
+	s.phase = ACTIVE_PROBE;
+	s.baseline = 156250;
+	s.since = a.now;
+	a.rtt = 110000;
+	a.sample = a.acked = 680;
+	a.lost = 120;
+	a.cwnd = 4000;
+	tick();
+	assert(o.compensated && o.bandwidth == 156250 && o.cwnd == 4000);
+	assert(o.pacing_rate == 156250ULL * 338 / 4);
+	a.ca = CUBO_RECOVERY;
+	for (unsigned i = 0; i < 32; ++i) {
+		tick();
+		assert(!s.suspect && o.bandwidth == 156250 && o.cwnd == 4000);
 	}
-	printf(" min_rtt=%u losses=%u\n", c.min_rtt_us, losses);
-	if (windowed)
-		assert(c.min_rtt_us == DELAY * TICK_US);
-	return worst;
+	/* A full 50% loss needs a gain beyond the old 461/256 ceiling. */
+	reset();
+	s.phase = ACTIVE_PROBE;
+	s.baseline = 156250;
+	s.since = a.now;
+	a.sample = a.acked = 400;
+	a.lost = 400;
+	tick();
+	assert(o.pacing_rate == 156250ULL * 574 / 4);
+	/* Extra probe drops without any increase in delivery cannot
+	 * bootstrap a higher peak. */
+	a.sample = a.acked = 800;
+	a.lost = 800;
+	tick();
+	assert(o.bandwidth == 156250);
+	/* Enforce the actual rate used for the sampled interval. */
+	reset();
+	a.sample = a.acked = 900;
+	a.lost = 300;
+	o.pacing_rate = 12500000;
+	tick();
+	assert(o.compensated && o.bandwidth == 195312);
+	reset();
+	a.sample = a.acked = 900;
+	a.lost = 300;
+	a.rtt = 110001;
+	tick();
+	assert(!o.compensated && o.bandwidth == 175781);
+	/* Gross offer is much lower than B, still no queue evidence. */
+	reset();
+	a.sample = a.acked = 300;
+	a.lost = 90;
+	for (int i = 0; i < 24; ++i) {
+		tick();
+		assert(!s.suspect && o.bandwidth == 156250);
+	}
+	puts("PASS low-RTT loss, physical rate cap, dynamic gain, queue-only reset");
 }
 
-/* Present a completed round with a 1% delivery deficit. Only sparse loss
- * in unrestricted recovery can renew the previous peak's timestamp.
- */
-static void check_budget(const struct cubo_params *p)
+static void shallow_overflow(void)
 {
-	enum { SPARSE, SEVERE, CWR, LOSS, POLICER, DEEP, CAPPED, QUEUED, LIMITED, END };
-	const unsigned bw = RATE >> CUBO_BW_SHIFT;
+	reset();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	a.acked = a.sample = 400;
+	a.lost = 400;
+	a.rtt = 104999;
+	tick();
+	assert(o.compensated);
+	a.rtt = 105000;
+	tick();
+	assert(!s.suspect && !o.compensated);
+	tick();
+	assert(s.shallow && s.suspect == 78125 && o.bandwidth == 156250);
+	tick();
+	assert(o.bandwidth == 82031 && !s.suspect && !o.compensated);
 
-	for (unsigned mode = SPARSE; mode < END; mode++) {
-		struct cubo_state c;
-		struct cubo_ack_in a = {
-			.now_us = 120000, .srtt_us = 112000, .rs_rtt_us = 112000,
-			.mss = MSS, .cwnd = 2500, .ssthresh = 2500, .acked_sacked = 1,
-			.ca_state = CUBO_CA_RECOVERY, .delivered = 1001,
-		};
-		struct cubo_ack_out out;
+	/* A clean intervening round must cancel the first candidate. */
+	reset();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	a.acked = a.sample = 400;
+	a.lost = 400;
+	a.rtt = 110000;
+	tick();
+	a.rtt = 100000;
+	tick();
+	assert(s.suspect);
+	a.rtt = 110000;
+	tick();
+	assert(!s.suspect && !s.shallow && o.bandwidth == 156250);
+	a.lost = 399;
+	tick();
+	assert(s.suspect);
+	tick();
+	assert(!s.suspect && o.bandwidth == 156250);
 
-		init(&c, p);
-		c.ca_state_prev = CUBO_CA_RECOVERY;
-		c.lossy = 1;
-		c.samples = 100;
-		c.round_delivered = 990;
-		c.round_losses = 10;
-		c.round_bw_hi = (bw * 99 + 99) / 100;
-		switch (mode) {
-		case SEVERE: c.round_delivered = 980; c.round_losses = 20; break;
-		case CWR: a.ca_state = CUBO_CA_CWR; break;
-		case LOSS: a.ca_state = CUBO_CA_LOSS; break;
-		case POLICER: c.policer = 1; break;
-		case DEEP: a.srtt_us = 151000; a.cwnd = 800; break;
-		case CAPPED: c.rate_capped = 2; break;
-		case QUEUED: c.elevated = 91; break;
-		case LIMITED: c.flags |= CUBO_LIMITED; break;
-		}
-		cubo_core_on_ack(&c, p, &a, &out);
-		assert(cubo_minmax_get(&c.max_bw) == bw);
-		assert(c.max_bw.s[0].t == (mode == SPARSE ? 1U : 0U));
-		assert(out.pacing_rate <= RATE);
-	}
-}
-
-static void check_contraction(const struct cubo_params *p)
-{
-	struct cubo_state c;
-	struct cubo_ack_in a = {
-		.now_us = 120000, .srtt_us = 130000, .rs_rtt_us = 130000,
-		.mss = MSS, .cwnd = 2500, .ssthresh = 2500, .acked_sacked = 1,
-		.ca_state = CUBO_CA_RECOVERY, .delivered = 1001,
-	};
-	struct cubo_ack_out out;
-	const unsigned half = (RATE / 2) >> CUBO_BW_SHIFT;
-
-	init(&c, p);
-	for (unsigned i = 0; i < 2; i++) {
-		c.samples = c.elevated = 100;
-		c.round_delivered = 500;
-		c.round_losses = 5;
-		c.round_bw_hi = half;
-		cubo_core_on_ack(&c, p, &a, &out);
-		assert(out.pacing_rate <= RATE / 2);
-		assert(c.shrink_bw == (i ? 0 : half));
-		a.prior_delivered = a.delivered;
-		a.delivered += 500;
-		a.now_us += 130000;
-	}
-	assert(cubo_minmax_get(&c.max_bw) == half);
+	/* Losses arrive separately from delivery. The compensated peak
+	 * must not mask the actual peak of the completed round. */
+	reset();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	a.rtt = 110000;
+	a.acked = 200;
+	a.sample = 400;
+	a.lost = 199;
+	tick();
+	assert(o.compensated);
+	a.lost = 201;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	tick();
+	assert(s.suspect == 78125 && !o.compensated);
+	puts("PASS shallow overflow, 5ms/50% boundaries, interrupted rounds, split ACKs");
 }
 
 int main(void)
 {
-	struct cubo_params p;
-
-	cubo_params_init_defaults(&p);
-	check_budget(&p);
-	check_contraction(&p);
-	for (unsigned i = 0; i < 10; i++) {
-		double pacing = replay(i, false, 100);
-		double window = replay(i, true, 100);
-
-		double three = replay(i, true, 33);
-		double five = replay(i, true, 20);
-
-		assert(pacing >= 110.0 && window >= 109.0);
-		assert(three >= 83.0 && five >= 70.0);
+	shallow_overflow();
+	physical_delivery();
+	loss_budget();
+	reset();
+	for (int i = 0; i < 16 && s.phase != ACTIVE_PROBE; i++)
+		tick();
+	assert(s.phase == ACTIVE_PROBE);
+	a.rtt = 128000;
+	a.acked = 1;
+	a.prior = 0;
+	a.delivered++;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.rtt == 100000 && s.phase == ACTIVE_PROBE);
+	unsigned d = s.delivered;
+	a.acked = 0;
+	a.lost = 1;
+	a.ca = CUBO_RECOVERY;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.delivered == d && s.lost == 1 && !o.reduced);
+	a.acked = 800;
+	a.lost = 0;
+	a.rtt = 100000;
+	a.sample = 1100;
+	tick();
+	tick();
+	assert(s.step == 1 && !o.reduced && o.cwnd >= a.cwnd);
+	a.ca = CUBO_CWR;
+	tick();
+	assert(o.reduced && o.ssthresh >= 850 && s.phase == DRAIN);
+	tick();
+	assert(!o.reduced);
+	reset();
+	a.sample = a.acked = 300;
+	a.lost = 90;
+	a.rtt = 140000;
+	tick();
+	tick();
+	assert(o.bandwidth == 156250);
+	tick();
+	assert(s.bw == 61522 && s.phase == CRUISE);
+	reset();
+	a.now += 300000;
+	a.idle_restart = 1;
+	a.rtt = 400000;
+	a.acked = a.sample = 0;
+	tick();
+	assert(s.rtt == 100000 && o.bandwidth == 156250 && o.cwnd == 1000 &&
+	       o.pacing_rate == 10000000);
+	a.idle_restart = 0;
+	a.rtt = 100000;
+	a.acked = a.sample = 100;
+	a.lost = 12;
+	for (int i = 0; i < 24; i++) {
+		a.app_limited = i < 12;
+		a.rwnd_limited = i >= 12;
+		tick();
+		assert(o.bandwidth == 156250 && !s.stall);
 	}
+	a.sample = 1000;
+	tick();
+	assert(o.bandwidth > 156250);
+	/* Three non-queued rounds above 20% loss cap the next probe.
+	 * A 10% delivery improvement lifts the cap immediately. */
+	reset();
+	a.lost = 210;
+	a.rtt = 115000;
+	tick();
+	tick();
+	tick();
+	a.lost = 0;
+	tick();
+	for (int i = 0; i < 10 && s.phase != ACTIVE_PROBE; i++)
+		tick();
+	assert(s.phase == ACTIVE_PROBE && o.pacing_rate == 156250ULL * 294 / 4);
+	a.sample = 880;
+	tick();
+	assert(s.phase == ACTIVE_PROBE && o.pacing_rate == 171875ULL * 320 / 4);
+	reset();
+	s.phase = CRUISE;
+	a.rtt = 110000;
+	a.now = 20000000;
+	tick();
+	assert(s.phase == CRUISE && o.pacing_rate == 156250ULL * 218 / 4);
+	a.now = 45000000;
+	a.srtt = 135000;
+	tick();
+	assert(s.phase == REF_RTT && o.cwnd == 200);
+	a.rtt = 99000;
+	tick();
+	assert(s.phase == CRUISE && s.rtt == 99000);
+	reset();
+	a.ca = CUBO_RECOVERY;
+	a.lost = 40;
+	tick();
+	tick();
+	assert(o.compensated && o.pacing_rate == 164062ULL * 64 && !o.reduced);
+	a.ca = CUBO_LOSS;
+	tick();
+	assert(o.reduced);
+	tick();
+	assert(!o.reduced);
+	reset();
+	a.rtt = 115000;
+	a.inflight = 0;
+	tick();
+	a.inflight = 800;
+	tick();
+	a.rtt = 110000;
+	a.inflight = 0;
+	tick();
+	a.inflight = 800;
+	tick();
+	a.rtt = 106000;
+	a.inflight = 0;
+	tick();
+	assert(s.rtt == 100000);
+	puts("PASS soft cap, RTT refresh, jitter, duplicate ACK, recovery, ECN, two-round "
+	     "drop, idle, limited");
 }

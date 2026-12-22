@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-VERSION := 1.0.0
+VERSION := 2.0.0
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 PWD  := $(CURDIR)
@@ -11,7 +11,7 @@ CXX ?= c++
 DKMS_NAME := libcubo
 DKMS_SRC  := /usr/src/$(DKMS_NAME)-$(VERSION)
 
-.PHONY: all module test test-sanitize check install dkms.conf dkms-install dkms-uninstall clean dkms-preflight
+.PHONY: all module test test-wan test-sanitize check install dkms.conf dkms-install dkms-uninstall clean dkms-preflight
 
 all: module
 
@@ -25,6 +25,9 @@ module:
 
 test:
 	CC="$(CC)" CXX="$(CXX)" ./tests/gate.sh
+
+test-wan:
+	CC="$(CC)" ./tests/gate.sh --wan
 
 test-sanitize:
 	CC="$(CC)" CXX="$(CXX)" SANITIZE=1 ./tests/gate.sh
