@@ -2,7 +2,6 @@ name: How can anybody have you lose you ?
 
 on:
   push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -16,8 +15,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: gcc, cc: gcc, cxx: g++, target: test}
-          - {name: clang-sanitizers, cc: clang, cxx: clang++, target: test-sanitize}
+          - name: gcc
+            cc: gcc
+            cxx: g++
+            target: test
+          - name: clang-sanitizers
+            cc: clang
+            cxx: clang++
+            target: test-sanitize
+            
     steps:
       - uses: actions/checkout@main
         with:

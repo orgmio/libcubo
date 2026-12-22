@@ -6,6 +6,22 @@
 static struct cubo_state s;
 static struct cubo_input a;
 static struct cubo_output o;
+static cubo_u32 unpack(const cubo_u8 *p)
+{
+	cubo_u32 n = p[0] + ((cubo_u32)p[1] << 8) + ((cubo_u32)(p[2] & 15) << 16);
+	return n << (p[2] >> 4);
+}
+static void pack(cubo_u8 *p, cubo_u32 v)
+{
+	cubo_u32 shift = 0;
+	while (v >= 1U << 20) {
+		v >>= 1;
+		shift++;
+	}
+	p[0] = v;
+	p[1] = v >> 8;
+	p[2] = (v >> 16) | (shift << 4);
+}
 static void tick(void)
 {
 	a.sample_lost = a.lost;
@@ -46,7 +62,7 @@ static void loss_budget(void)
 	a.rtt = 140000;
 	tick();
 	tick();
-	assert(s.phase == DRAIN && s.suspect == 78125 && o.bandwidth == 156250);
+	assert(s.phase == DRAIN && unpack(s.suspect) == 78125 && o.bandwidth == 156250);
 	tick();
 	assert(s.phase == CRUISE && o.bandwidth == 82031);
 }
@@ -56,7 +72,7 @@ static void physical_delivery(void)
 	/* 15% loss, exactly 1.10 R. Two complete history windows. */
 	reset();
 	s.phase = ACTIVE_PROBE;
-	s.baseline = 156250;
+	pack(s.baseline, 156250);
 	s.since = a.now;
 	a.rtt = 110000;
 	a.sample = a.acked = 680;
@@ -68,12 +84,12 @@ static void physical_delivery(void)
 	a.ca = CUBO_RECOVERY;
 	for (unsigned i = 0; i < 32; ++i) {
 		tick();
-		assert(!s.suspect && o.bandwidth == 156250 && o.cwnd == 4000);
+		assert(!unpack(s.suspect) && o.bandwidth == 156250 && o.cwnd == 4000);
 	}
 	/* A full 50% loss needs a gain beyond the old 461/256 ceiling. */
 	reset();
 	s.phase = ACTIVE_PROBE;
-	s.baseline = 156250;
+	pack(s.baseline, 156250);
 	s.since = a.now;
 	a.sample = a.acked = 400;
 	a.lost = 400;
@@ -104,7 +120,7 @@ static void physical_delivery(void)
 	a.lost = 90;
 	for (int i = 0; i < 24; ++i) {
 		tick();
-		assert(!s.suspect && o.bandwidth == 156250);
+		assert(!unpack(s.suspect) && o.bandwidth == 156250);
 	}
 	puts("PASS low-RTT loss, physical rate cap, dynamic gain, queue-only reset");
 }
@@ -121,11 +137,11 @@ static void shallow_overflow(void)
 	assert(o.compensated);
 	a.rtt = 105000;
 	tick();
-	assert(!s.suspect && !o.compensated);
+	assert(!unpack(s.suspect) && !o.compensated);
 	tick();
-	assert(s.shallow && s.suspect == 78125 && o.bandwidth == 156250);
+	assert(s.shallow && unpack(s.suspect) == 78125 && o.bandwidth == 156250);
 	tick();
-	assert(o.bandwidth == 82031 && !s.suspect && !o.compensated);
+	assert(o.bandwidth == 82031 && !unpack(s.suspect) && !o.compensated);
 
 	/* A clean intervening round must cancel the first candidate. */
 	reset();
@@ -137,15 +153,15 @@ static void shallow_overflow(void)
 	tick();
 	a.rtt = 100000;
 	tick();
-	assert(s.suspect);
+	assert(unpack(s.suspect));
 	a.rtt = 110000;
 	tick();
-	assert(!s.suspect && !s.shallow && o.bandwidth == 156250);
+	assert(!unpack(s.suspect) && !s.shallow && o.bandwidth == 156250);
 	a.lost = 399;
 	tick();
-	assert(s.suspect);
+	assert(unpack(s.suspect));
 	tick();
-	assert(!s.suspect && o.bandwidth == 156250);
+	assert(!unpack(s.suspect) && o.bandwidth == 156250);
 
 	/* Losses arrive separately from delivery. The compensated peak
 	 * must not mask the actual peak of the completed round. */
@@ -162,7 +178,24 @@ static void shallow_overflow(void)
 	a.delivered += a.acked;
 	cubo_on_ack(&s, &a, &o);
 	tick();
-	assert(s.suspect == 78125 && !o.compensated);
+	assert(unpack(s.suspect) == 78125 && !o.compensated);
+	/* Round-level loss compensation when adapter omits sample_lost
+	 * (e.g. Linux TCP rate_sample only reports per-ACK new losses). */
+	reset();
+	s.phase = CRUISE;
+	a.acked = a.sample = 720;
+	a.lost = 80;
+	a.sample_lost = 0;
+	a.pacing_rate = 10000000;
+	a.now += 100000;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	a.now += 100000;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	assert(o.bandwidth == 156250 && !unpack(s.suspect));
 	puts("PASS shallow overflow, 5ms/50% boundaries, interrupted rounds, split ACKs");
 }
 
@@ -286,7 +319,7 @@ int main(void)
 	tick();
 	for (int i = 0; i < 10 && s.phase != ACTIVE_PROBE; i++)
 		tick();
-	assert(s.phase == ACTIVE_PROBE && o.pacing_rate == 156250ULL * 294 / 4);
+	assert(s.phase == ACTIVE_PROBE && o.pacing_rate == 156250ULL * 307 / 4);
 	a.sample = 880;
 	tick();
 	assert(s.phase == ACTIVE_PROBE && o.pacing_rate == 171875ULL * 320 / 4);

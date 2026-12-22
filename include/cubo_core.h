@@ -33,12 +33,13 @@ struct cubo_output {
 
 struct cubo_state {
 	cubo_u8 history[16][3];
-	cubo_u32 bw, rtt, refreshed, since, next, peak, baseline, suspect, saved, candidate;
+	cubo_u32 bw, rtt, refreshed, since, next, saved, candidate;
 	cubo_u16 delivered, lost, high, measured;
-	cubo_u8 raw_peak[3]; /* same encoding as history, before compensation */
+	cubo_u8 peak[3], baseline[3], suspect[3], raw_peak[3], raw_base[3];
 	cubo_u8 phase : 3, step : 3, streak : 2;
 	cubo_u8 index : 4, stall : 3, shallow : 1;
-	cubo_u8 samples, flags, feedback;
+	cubo_u8 samples : 6, backoff : 2;
+	cubo_u8 flags, feedback;
 };
 _Static_assert(sizeof(struct cubo_state) <= 104, "Cubo private state too large");
 

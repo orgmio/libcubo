@@ -20,7 +20,7 @@ int main(void)
 	a.send_span = 500;
 	a.ack_span = 800;
 	cubo_on_ack(&s, &a, &o);
-	assert(s.next == 84 && o.bandwidth == 1562500 && o.bdp == 100 && o.cwnd == 400);
+	assert(s.next == 84 && o.bandwidth == 1562500 && o.bdp == 100 && o.cwnd == 450);
 	a.sample = 0xffffffff;
 	a.mss = 0xffffffff;
 	a.rate_limit = 3000;
