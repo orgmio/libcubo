@@ -1,3 +1,6 @@
+## 2026-12-22 13:43:35 UTC+0800
+> 排查持续丢包时 Cubo 启动和扩容探测停滞。
+shared_queue.c 的丢包场景保持 CUBO_OPEN，不能代替恢复期测试。replay_recovery.c 另测持续 CUBO_RECOVERY 时的受控探测。C 核心与 MIO 的 Go 实现独立，测试结果不能直接互用。
 ## 2026-12-22 13:06:03 UTC+0800
 > 7.0.0-1024-azure 编译失败及首次 Linux TCP 验证
 Kbuild 需要 src/tcp_cubo.c，CI 还调用 tests/live_tcp.sh。两个文件均已补齐。Azure 7.0 的 rate_sample.losses 仅统计本次 ACK 新判丢包，不能直接当作整个采样区间的丢包数。已验证同版本 x86_64 头文件构建，模块加载及 TCP 冒烟测试在 Linux 7.3.10 ARM64 完成。

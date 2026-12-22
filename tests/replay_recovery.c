@@ -166,8 +166,53 @@ static void shallow_overflow(void)
 	puts("PASS shallow overflow, 5ms/50% boundaries, interrupted rounds, split ACKs");
 }
 
+static void recovery_probe(void)
+{
+	reset();
+	a.ca = CUBO_RECOVERY;
+	a.acked = a.sample = 760;
+	a.lost = 40;
+	for (unsigned i = 0; i < 3; i++)
+		tick();
+	assert(s.phase == FAST_START && o.pacing_rate == 12500000);
+	a.rtt = 105000;
+	tick();
+	assert(o.bandwidth == 156250 && o.pacing_rate == 10000000);
+	a.rtt = 100000;
+	a.rwnd_limited = 1;
+	tick();
+	assert(o.pacing_rate == 10000000);
+
+	/* 持续恢复，按上轮实际发送预算交付，瓶颈从 80 扩到 400 Mbps。 */
+	reset();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	o.pacing_rate = 10000000;
+	unsigned reached = 0, peak = 0, queue = 0;
+	for (unsigned i = 1; i <= 32; i++) {
+		unsigned sent = o.pacing_rate / 12500;
+		unsigned served = queue + sent > 4000 ? 4000 : queue + sent;
+		queue = queue + sent - served;
+		if (queue > peak)
+			peak = queue;
+		a.rtt = 100000 + queue * 25;
+		a.srtt = (7 * a.srtt + a.rtt) / 8;
+		a.lost = served / 20;
+		a.sample = a.acked = served - a.lost;
+		a.inflight = queue + served;
+		tick();
+		assert(s.step == 1 && o.pacing_rate <= (cubo_u64)o.bandwidth * 80);
+		if (a.acked >= 3600 && !reached)
+			reached = i;
+	}
+	printf("Recovery 5%%: first90=%u RTT, last=%.1f Mbps, peak=%u us\n",
+	       reached, a.acked / 10.0, peak * 25);
+	assert(reached && a.acked >= 3600 && peak <= 2000);
+}
+
 int main(void)
 {
+	recovery_probe();
 	shallow_overflow();
 	physical_delivery();
 	loss_budget();
