@@ -273,9 +273,11 @@ static u32 sample(struct cubo_state *s, const struct cubo_input *a, u32 r, int *
 		pack_rate(s->raw_peak, raw);
 
 	/* When an adapter (e.g. Linux TCP) only reports per-ACK new losses and
-	 * omits sample_lost, estimate interval losses from the live round ratio. */
+	 * omits sample_lost, estimate interval losses from the live round ratio.
+	 * Skip during echo/drain or when RTT lift + heavy loss indicates queue overflow. */
 	u64 slost = a->sample_lost;
-	if (!slost && s->lost && s->delivered &&
+	if (!slost && s->lost && s->delivered && !(s->flags & ECHO) &&
+	    !(lifted(r, s->rtt) && 2U * s->lost >= s->delivered) &&
 	    (low_loss(s) || ((s->feedback & RANDOM_LOSS) && !s->shallow)))
 		slost = (u64)a->sample * s->lost / s->delivered;
 
@@ -302,8 +304,10 @@ static u32 sample(struct cubo_state *s, const struct cubo_input *a, u32 r, int *
 		int no_raw_growth = (s->feedback & RANDOM_LOSS) && rbase
 					? (u64)raw * 50 <= (u64)rbase * 51
 					: raw <= s->bw;
-		if ((s->phase == ACTIVE_PROBE || s->phase == FAST_START) && no_raw_growth &&
-		    (a->ca == CUBO_OPEN || (s->feedback & RANDOM_LOSS)))
+		if (s->phase == CRUISE && raw <= s->bw)
+			v = min32(v, s->bw);
+		else if ((s->phase == ACTIVE_PROBE || s->phase == FAST_START) && no_raw_growth &&
+			 (a->ca == CUBO_OPEN || (s->feedback & RANDOM_LOSS)))
 			v = min32(v, s->bw);
 	}
 	if (v > unpack_rate(s->peak))
