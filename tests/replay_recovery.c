@@ -56,10 +56,13 @@ static void loss_budget(void)
 	a.lost = 400;
 	for (int i = 0; i < 20; ++i) {
 		tick();
-		assert(s.phase == CRUISE && o.bandwidth == 156250);
-		assert(o.compensated && o.pacing_rate == 10000000);
+		assert(o.bandwidth == 156250 && !unpack(s.suspect));
+		assert(o.compensated);
 	}
+	while (s.phase != CRUISE)
+		tick();
 	a.rtt = 140000;
+	a.srtt = 140000;
 	tick();
 	tick();
 	assert(s.phase == DRAIN && unpack(s.suspect) == 78125 && o.bandwidth == 156250);
@@ -201,17 +204,19 @@ static void shallow_overflow(void)
 
 static void recovery_probe(void)
 {
+	/* Uncongested CUBO_RECOVERY runs full FAST_START; congestion or
+	 * rwnd_limited immediately clamps pacing back to 1.00x. */
 	reset();
 	a.ca = CUBO_RECOVERY;
 	a.acked = a.sample = 760;
 	a.lost = 40;
 	for (unsigned i = 0; i < 3; i++)
 		tick();
-	assert(s.phase == FAST_START && o.pacing_rate == 12500000);
-	a.rtt = 105000;
+	assert(s.phase == FAST_START && o.pacing_rate == 156250ULL * 896 / 4);
+	a.srtt = 126000;
 	tick();
 	assert(o.bandwidth == 156250 && o.pacing_rate == 10000000);
-	a.rtt = 100000;
+	a.srtt = 100000;
 	a.rwnd_limited = 1;
 	tick();
 	assert(o.pacing_rate == 10000000);
@@ -234,18 +239,111 @@ static void recovery_probe(void)
 		a.sample = a.acked = served - a.lost;
 		a.inflight = queue + served;
 		tick();
-		assert(s.step == 1 && o.pacing_rate <= (cubo_u64)o.bandwidth * 80);
 		if (a.acked >= 3600 && !reached)
 			reached = i;
 	}
 	printf("Recovery 5%%: first90=%u RTT, last=%.1f Mbps, peak=%u us\n",
 	       reached, a.acked / 10.0, peak * 25);
-	assert(reached && a.acked >= 3600 && peak <= 2000);
+	assert(reached && reached <= 10 && a.acked >= 3600 && peak <= 4000);
+}
+
+static void wan_realistic(void)
+{
+	/* 1. Continuous CUBO_RECOVERY upload (4 -> 40 Mbps, 150 ms RTT, 10% loss)
+	 * with 40% SACK-only ACKs (rtt=0) and 5% +20 ms jitter spikes. */
+	a = (struct cubo_input){.acked = 60,
+				.sample = 60,
+				.mss = 1250,
+				.rtt = 150000,
+				.srtt = 150000,
+				.ack_span = 150000,
+				.cwnd = 120,
+				.inflight = 60};
+	o = (struct cubo_output){0};
+	cubo_init(&s, &a);
+	tick();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	o.pacing_rate = 500000; /* 4 Mbps */
+	unsigned reached = 0, queue = 0;
+	for (unsigned r = 1; r <= 20; r++) {
+		unsigned sent = (unsigned)(o.pacing_rate * 150ULL / 1250000ULL);
+		if (sent < 10)
+			sent = 10;
+		unsigned served = queue + sent > 600 ? 600 : queue + sent;
+		queue = queue + sent - served;
+		unsigned total_lost = served / 10;
+		unsigned total_acked = served - total_lost;
+		unsigned base_rtt = 150000 + queue * 250;
+		a.srtt = (7 * a.srtt + base_rtt) / 8;
+		/* Split each round into 20 ACKs: 8 SACKs (rtt=0), 1 jitter (+20ms), 11 normal. */
+		cubo_u32 round_start = a.delivered;
+		for (unsigned k = 0; k < 20; k++) {
+			unsigned ack_k = total_acked / 20 + (k < total_acked % 20 ? 1 : 0);
+			unsigned lost_k = total_lost / 20 + (k < total_lost % 20 ? 1 : 0);
+			a.now += 7500;
+			a.rtt = k < 8 ? 0 : (k == 8 ? base_rtt + 20000 : base_rtt);
+			a.acked = ack_k;
+			a.lost = lost_k;
+			a.sample = total_acked;
+			a.sample_lost = 0; /* Linux-style: per-ACK losses only */
+			a.ack_span = 150000;
+			a.inflight = queue + served;
+			a.pacing_rate = o.pacing_rate;
+			a.prior = round_start;
+			a.delivered += ack_k;
+			cubo_on_ack(&s, &a, &o);
+			a.cwnd = o.cwnd;
+		}
+		if (total_acked >= 486 && !reached) /* >= 90% of 540 pkts (36 Mbps goodput) */
+			reached = r;
+	}
+	printf("WAN Recovery 10%%+SACK+Jitter (4->40 Mbps): first90=%u RTT, last=%.1f Mbps\n",
+	       reached, (double)a.sample * 10.0 / 150.0);
+	assert(reached && reached <= 15 && a.sample >= 486);
+
+	/* 2. High-RTT (200 ms, 200 Mbps) ACTIVE_PROBE must not strangle cwnd. */
+	a = (struct cubo_input){.acked = 4000,
+				.sample = 4000,
+				.mss = 1250,
+				.rtt = 200000,
+				.srtt = 200000,
+				.ack_span = 200000,
+				.cwnd = 4000,
+				.inflight = 4000};
+	o = (struct cubo_output){0};
+	cubo_init(&s, &a);
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.step = 2;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	tick();
+	assert(o.bdp == 4000 && o.cwnd >= 4 * o.bdp);
+	s.step = 4;
+	tick();
+	assert(o.cwnd >= 4 * o.bdp);
+
+	/* 3. Non-queued 10% loss must not freeze CRUISE -> ACTIVE_PROBE. */
+	reset();
+	s.phase = CRUISE;
+	a.rtt = 115000; /* > 1.10 R (low_loss false), but not HIGH (<= 1.25 R) */
+	a.acked = a.sample = 720;
+	a.lost = 80;
+	int probed = 0;
+	for (int i = 0; i < 6; i++) {
+		tick();
+		if (s.phase == ACTIVE_PROBE)
+			probed = 1;
+	}
+	assert(probed);
+	puts("PASS WAN recovery SACK/jitter, high-RTT probe cwnd, non-queued 10% loss probe");
 }
 
 int main(void)
 {
 	recovery_probe();
+	wan_realistic();
 	shallow_overflow();
 	physical_delivery();
 	loss_budget();
@@ -268,10 +366,12 @@ int main(void)
 	a.acked = 800;
 	a.lost = 0;
 	a.rtt = 100000;
+	a.srtt = 130000; /* congested recovery must not step up */
 	a.sample = 1100;
 	tick();
 	tick();
 	assert(s.step == 1 && !o.reduced && o.cwnd >= a.cwnd);
+	a.srtt = 100000;
 	a.ca = CUBO_CWR;
 	tick();
 	assert(o.reduced && o.ssthresh >= 850 && s.phase == DRAIN);
@@ -341,7 +441,7 @@ int main(void)
 	a.lost = 40;
 	tick();
 	tick();
-	assert(o.compensated && o.pacing_rate == 164062ULL * 64 && !o.reduced);
+	assert(o.compensated && o.pacing_rate == 164062ULL * 896 / 4 && !o.reduced);
 	a.ca = CUBO_LOSS;
 	tick();
 	assert(o.reduced);

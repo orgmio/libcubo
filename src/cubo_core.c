@@ -128,7 +128,8 @@ static int measure(struct cubo_state *s, const struct cubo_input *a, u32 r)
 
 static int low_loss(const struct cubo_state *s)
 {
-	return !s->shallow && s->lost && s->delivered && s->measured == s->delivered &&
+	return !s->shallow && s->lost && s->delivered && s->measured &&
+	       (s->delivered < 8 || 4U * s->measured >= s->delivered) &&
 	       !(s->feedback & ABOVE_LOW);
 }
 
@@ -152,7 +153,10 @@ static void finish(struct cubo_state *s, const struct cubo_input *a)
 	if (s->shallow) {
 		p = raw;
 		f |= MODERATE;
-	} else if (low_loss(s)) {
+	} else if (low_loss(s) ||
+		   ((s->feedback & RANDOM_LOSS) && !high && s->lost && s->delivered &&
+		    s->measured && (s->delivered < 8 || 4U * s->measured >= s->delivered) &&
+		    (!a->srtt || !s->rtt || 100ULL * a->srtt <= 125ULL * s->rtt))) {
 		f |= RANDOM_LOSS;
 		/* Round-level physical delivery compensation for adapters
 		 * (e.g. Linux TCP) that only report per-ACK new losses. */
@@ -172,7 +176,7 @@ static void finish(struct cubo_state *s, const struct cubo_input *a)
 		}
 	} else if (d >= 32 && (17 * l >= 3 * d || (high && 24 * l >= d)))
 		f |= SEVERE;
-	else if (high || (n && 100 * l >= 8 * n))
+	else if (high)
 		f |= MODERATE;
 	if (!high && 5 * l > n && p && d && !(s->flags & LIMITED)) {
 		if (s->streak < 3)
@@ -253,7 +257,10 @@ static u32 sample(struct cubo_state *s, const struct cubo_input *a, u32 r, int *
 		s->measured += d;
 		if (d && !lifted(r, s->rtt))
 			s->feedback |= NO_LIFT;
-		if (d && 10ULL * r > 11ULL * s->rtt)
+		if (d && 10ULL * r > 11ULL * s->rtt &&
+		    ((d >= 16 && 8U * d >= s->delivered) ||
+		     (a->srtt && 10ULL * a->srtt > 11ULL * s->rtt) ||
+		     (r > s->rtt && r - s->rtt > max32(8000, s->rtt / 4))))
 			s->feedback |= ABOVE_LOW;
 		if (r > s->rtt && r - s->rtt > max32(8000, s->rtt / 4))
 			s->high += d;
@@ -265,21 +272,28 @@ static u32 sample(struct cubo_state *s, const struct cubo_input *a, u32 r, int *
 	if (raw > unpack_rate(s->raw_peak))
 		pack_rate(s->raw_peak, raw);
 
+	/* When an adapter (e.g. Linux TCP) only reports per-ACK new losses and
+	 * omits sample_lost, estimate interval losses from the live round ratio. */
+	u64 slost = a->sample_lost;
+	if (!slost && s->lost && s->delivered &&
+	    (low_loss(s) || ((s->feedback & RANDOM_LOSS) && !s->shallow)))
+		slost = (u64)a->sample * s->lost / s->delivered;
+
 	/* First queued loss burst after a clean startup round: do not
 	 * promote the initial FIFO overshoot to a bandwidth peak. */
 	int burst = s->phase == FAST_START && s->bw && raw > s->bw && r > s->rtt &&
 		    !(s->feedback & (RANDOM_LOSS | MODERATE | SEVERE)) && a->sample >= 32 &&
-		    a->sample_lost * 4ULL >= a->sample;
-	int overflow = lifted(r, s->rtt) && a->sample_lost >= a->sample &&
+		    slost * 4ULL >= a->sample;
+	int overflow = lifted(r, s->rtt) && slost >= a->sample &&
 		       (u64)raw * 100 < (u64)s->bw * 74;
 	int low_rtt = (s->feedback & RANDOM_LOSS)
 			  ? (r <= s->rtt + max32(8000, s->rtt / 4))
 			  : (10ULL * r <= 11ULL * s->rtt);
-	*comp = a->sample_lost && r && low_rtt && a->pacing_rate &&
+	*comp = slost && r && low_rtt && a->pacing_rate &&
 		a->ca < CUBO_CWR && !(s->flags & LIMITED) && !s->shallow && !overflow && !burst;
 	u32 v = raw;
 	if (*comp) {
-		v = delivery_rate((u64)a->sample + a->sample_lost, a->mss, span);
+		v = delivery_rate((u64)a->sample + slost, a->mss, span);
 		v = min32(v, sat(a->pacing_rate / 64));
 		/* Compare against prior uncompensated delivery when random loss is
 		 * active, so high-loss links can still discover full physical capacity
@@ -331,14 +345,11 @@ static void enter(struct cubo_state *s, u32 now, unsigned phase, int slow)
 	}
 }
 
-/* 恢复期仅借用首档探测，不因重传补偿升档。 */
-static int recovery_probe(const struct cubo_state *s, const struct cubo_input *a)
+/* 恢复期仅在存在真实排队拥塞时限制加速，避免随机丢包锁死起步与探测。 */
+static int recovery_congested(const struct cubo_state *s, const struct cubo_input *a)
 {
-	return a->ca == CUBO_RECOVERY && (s->feedback & RANDOM_LOSS) &&
-	       !(s->feedback & ABOVE_LOW) && !(s->flags & (LIMITED | SOFT | REFRESH)) &&
-	       !s->streak && a->acked && a->rtt && a->srtt && !lifted(a->rtt, s->rtt) &&
-	       10ULL * a->srtt <= 11ULL * s->rtt && s->measured == s->delivered &&
-	       (s->delivered < 32 || 17U * s->lost < 3U * s->delivered);
+	return (s->feedback & (HIGH | SEVERE)) || s->shallow ||
+	       (s->rtt && a->srtt && 100ULL * a->srtt > 125ULL * s->rtt);
 }
 
 static void decide(struct cubo_state *s, const struct cubo_input *a, u32 bdp, int boundary,
@@ -399,14 +410,15 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, u32 bdp, in
 		break;
 	}
 	case ACTIVE_PROBE: {
-		if (boundary && (f & HIGH)) {
+		int cur_high = s->measured && 2U * s->high > s->measured;
+		if ((boundary && (f & HIGH)) || cur_high) {
 			s->step = 1;
 			if (s->backoff < 3)
 				s->backoff++;
 			enter(s, now, DRAIN, 1);
 			break;
 		}
-		if (a->ca == CUBO_RECOVERY) {
+		if (a->ca == CUBO_RECOVERY && !probe) {
 			if ((u64)t >= 2ULL * r)
 				enter(s, now, CRUISE, 0);
 			break;
@@ -434,7 +446,9 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, u32 bdp, in
 				s->step--;
 			if (s->backoff < 3)
 				s->backoff++;
-			enter(s, now, DRAIN, 0);
+			int queued = (u64)a->inflight * 20 > (u64)bdp * 21 || s->lost ||
+				     (a->rtt && lifted(a->rtt, r));
+			enter(s, now, queued ? DRAIN : CRUISE, 0);
 		}
 		break;
 	}
@@ -467,7 +481,7 @@ static void output(struct cubo_state *s, const struct cubo_input *a, struct cubo
 		w = gain(bdp, 1152);
 		break;
 	case DRAIN:
-		g = (s->flags & SLOW) ? 166 : 192;
+		g = (s->flags & SLOW) ? 166 : 210;
 		w = gain(bdp, 384);
 		break;
 	case CRUISE:
@@ -476,7 +490,8 @@ static void output(struct cubo_state *s, const struct cubo_input *a, struct cubo
 		break;
 	case ACTIVE_PROBE:
 		g = probe_gain(s);
-		w = sat((u64)bdp + max32(128, packets(b, 32000, a->mss)));
+		w = max32(gain(bdp, max32(1024, g * 2)),
+			  sat((u64)bdp + max32(128, packets(b, 32000, a->mss))));
 		break;
 	case REF_RTT:
 		g = 218;
@@ -485,14 +500,9 @@ static void output(struct cubo_state *s, const struct cubo_input *a, struct cubo
 	}
 	if (a->idle_restart && g > 256)
 		g = 256;
-	if (a->ca == CUBO_RECOVERY) {
-		/* 启动停滞两轮后再试探，正常排空和校准仍可减速。 */
-		if (probe && (s->phase == ACTIVE_PROBE ||
-			      (s->phase == FAST_START && s->stall >= 2)))
-			g = 320;
-		else
-			g = min32(g, 256);
-	} else if ((s->feedback & MODERATE) && g > 256)
+	if (a->ca == CUBO_RECOVERY && !probe)
+		g = min32(g, 256);
+	else if ((s->feedback & MODERATE) && g > 256)
 		g = 256;
 	if (!b && r) {
 		u64 bytes = (u64)a->cwnd * min32(65535, a->mss);
@@ -538,7 +548,8 @@ void cubo_on_ack(struct cubo_state *s, const struct cubo_input *a, struct cubo_o
 	/* Preserve the completed-round peak for growth comparisons. */
 	u32 b = max32(s->bw, max32(v, unpack_rate(s->peak)));
 	u32 bdp = packets(b, s->rtt, a->mss);
-	int probe = v && recovery_probe(s, a);
+	int probe = a->ca == CUBO_RECOVERY && !recovery_congested(s, a) &&
+		    !(s->flags & (LIMITED | REFRESH));
 	decide(s, a, bdp, boundary, fresh, v, b, probe);
 	output(s, a, o, b, bdp, comp, probe);
 }
