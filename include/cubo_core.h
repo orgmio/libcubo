@@ -32,7 +32,11 @@ struct cubo_output {
 };
 
 struct cubo_state {
-	cubo_u8 history[16][3];
+	cubo_u16 history[16];
+	cubo_u32 sampled, watermark;
+	cubo_u8 delivery[3], ceiling[3];
+	cubo_u8 windows : 4, excess : 2, sampling : 1, queued : 1;
+	cubo_u8 winner : 4, queue_tick : 4;
 	cubo_u32 bw, rtt, refreshed, since, next, saved, candidate;
 	cubo_u16 delivered, lost, high, measured;
 	cubo_u8 peak[3], baseline[3], suspect[3], raw_peak[3], raw_base[3];

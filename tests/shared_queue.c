@@ -32,6 +32,12 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 	unsigned seed = 7, time = 0, change = 0, streak = 0, start = 0, scale = 0, exit = 0,
 		 drops = 0;
 	unsigned stamp[1300], total[1300], rtts[1300], part[5] = {0}, count = 0;
+	struct {
+		unsigned sent, retry, peak_tx, peak_q, delivered, rounds, loss_rounds, dropped;
+	} segment[3] = {0};
+	unsigned char *attempts = NULL;
+	unsigned unique = 0, repeated = 0, violations = 0;
+	int trace = initial < final && getenv("CUBO_TRACE");
 	double floor12 = 10000;
 	cubo_init(&s, &a);
 	while (time < 60000) {
@@ -52,6 +58,7 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 		}
 		unsigned tx = min(budget, a.cwnd > q ? a.cwnd - q : 0);
 		unsigned retry = min(tx, pending);
+		unsigned queued = q;
 		pending -= retry;
 		retrans += retry;
 		sent += tx;
@@ -60,6 +67,43 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 		q = q + tx - rx - lost;
 		if ((change || initial == final) && q > peak)
 			peak = q;
+		if (initial < final) {
+			unsigned k = !change ? 0 : count - change < 5 ? 1 : 2;
+			segment[k].sent += tx;
+			segment[k].retry += retry;
+			segment[k].delivered += rx;
+			segment[k].rounds++;
+			segment[k].loss_rounds += !!lost;
+			segment[k].dropped += lost;
+			if (tx > segment[k].peak_tx)
+				segment[k].peak_tx = tx;
+			if (q > segment[k].peak_q)
+				segment[k].peak_q = q;
+			violations += tx > budget || (tx && tx + queued > a.cwnd);
+			/* No random loss here. Retry FIFO first, then new data.
+			 * Track prior retries only for packets still pending. */
+			if (lost || retry) {
+				unsigned size = pending + retry + lost;
+				unsigned char *buf = realloc(attempts, size);
+				if (!buf)
+					abort();
+				attempts = buf;
+				for (unsigned i = 0; i < retry; i++) {
+					unique += attempts[i] == 0;
+					repeated += attempts[i] == 1;
+				}
+				for (unsigned i = 0; i < lost; i++) {
+					unsigned pos = tx - lost + i;
+					attempts[pending + retry + i] =
+						pos < retry ? min(2, attempts[pos] + 1) : 0;
+				}
+				memmove(attempts, attempts + retry, pending + lost);
+			}
+			if (trace)
+				printf("ms=%u phase=%u step=%u B=%.2f comp=%u tx=%u retry=%u rx=%u lost=%u q=%u cwnd=%u\n",
+				       time, s.phase, s.step, o.bandwidth * 0.000512,
+				       o.compensated, tx, retry, rx, lost, q, a.cwnd);
+		}
 		unsigned noise = 0;
 		for (unsigned i = 0; i < rx && loss; i++) {
 			seed = 1664525U * seed + 1013904223U;
@@ -122,6 +166,18 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 				floor12 = rate;
 		}
 	}
+	free(attempts);
+	if (initial < final) {
+		for (unsigned k = 0; k < 3; k++)
+			printf("scale segment=%s retry=%u/%u rx=%u dropped=%u loss_rounds=%u/%u peak_Mbps=%.1f peak_q=%u\n",
+			       k == 0 ? "before" : k == 1 ? "first5" : "later",
+			       segment[k].retry, segment[k].sent, segment[k].delivered,
+			       segment[k].dropped,
+			       segment[k].loss_rounds, segment[k].rounds,
+			       segment[k].peak_tx / 10.0, segment[k].peak_q);
+		printf("scale repeated=%u unique_retried=%u pending=%u budget_violations=%u\n",
+		       repeated, unique, pending, violations);
+	}
 	qsort(rtts, count, sizeof(*rtts), compare);
 	double rate = received * 10.0 / time, overhead = 100.0 * retrans / sent;
 	/* exit counts completed rounds before the boundary ACK. */
@@ -163,6 +219,9 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 		   : initial > final ? (exit && exit <= 2 && overhead <= 20)
 		   : drift	     ? floor12 >= 75
 				     : rate >= 85 && part[4] * 10 >= part[0] * 8;
+	if (initial < final && (violations || overhead >= 5 ||
+				sent != received + retrans + pending + q))
+		pass = 0;
 	for (unsigned i = 1; i < 5; i++)
 		if (initial == final && part[i] * 2 < part[i - 1])
 			pass = 0;

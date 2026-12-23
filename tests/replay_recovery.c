@@ -70,6 +70,40 @@ static void loss_budget(void)
 	assert(s.phase == CRUISE && o.bandwidth == 82031);
 }
 
+static void flat_rtt_overflow(void)
+{
+	for (unsigned reported = 0; reported <= 1; ++reported) {
+		reset();
+		s.phase = ACTIVE_PROBE;
+		pack(s.baseline, o.bandwidth);
+		a.sample = a.acked = 980;
+		a.inflight = 1180;
+		a.lost = 250;
+		a.sample_lost = reported ? a.lost : 0;
+		a.pacing_rate = o.pacing_rate;
+		a.now += a.rtt;
+		a.prior = a.delivered;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		assert(!o.compensated && s.phase == DRAIN && s.step == 1);
+		assert(o.bdp == 980 && o.cwnd == 1470 && o.pacing_rate == 191406ULL * 60);
+		a.lost = 0;
+		a.inflight = 980;
+		tick();
+		assert(s.phase == CRUISE && o.bandwidth == 191406);
+	}
+	/* Exactly 2% loss or no excess flight must retain compensation. */
+	for (unsigned i = 0; i < 2; ++i) {
+		reset();
+		a.sample = a.acked = 980;
+		a.inflight = i ? 980 : 1180;
+		a.lost = i ? 120 : 20;
+		tick();
+		assert(s.phase == FAST_START && o.compensated);
+	}
+	puts("PASS flat RTT overflow, missing sample_lost, loss and flight boundaries");
+}
+
 static void physical_delivery(void)
 {
 	/* 15% loss, exactly 1.10 R. Two complete history windows. */
@@ -345,6 +379,7 @@ int main(void)
 	recovery_probe();
 	wan_realistic();
 	shallow_overflow();
+	flat_rtt_overflow();
 	physical_delivery();
 	loss_budget();
 	reset();
