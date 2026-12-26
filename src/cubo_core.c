@@ -100,7 +100,10 @@ static int lifted(u64 rtt, u64 base)
 
 static int measure(struct cubo_state *s, const struct cubo_input *a)
 {
-	int low = a->inflight <= larger(4, a->cwnd / 4) ||
+	u32 bw = larger(s->bw, load(s->peak));
+	u32 bdp = (bw && s->rtt && a->mss) ? packets(bw, s->rtt, a->mss) : 0;
+	u32 thresh = bdp ? larger(4, bdp / 4) : larger(4, a->cwnd / 4);
+	int low = a->inflight <= thresh ||
 		  (s->phase == REF_RTT && a->inflight <= larger(16, a->cwnd));
 	u32 r = a->rtt;
 	if (!low)
@@ -166,8 +169,8 @@ static int finish(struct cubo_state *s, const struct cubo_input *a)
 		      d >= 32 && l >= d && s->measured == d && raw * 100 < b * 74 &&
 		      (!(s->flags & ECHO) || raw * n * 100 >= b * d * 74);
 	u32 rtt = a->rtt ? a->rtt : s->rtt;
-	int flat = a->rtt ? !lifted(a->rtt, s->rtt)
-			  : !(s->flags & ABOVE) && (s->flags & CLEAN);
+	int flat = !(s->flags & ABOVE) && (s->flags & CLEAN) &&
+		   (!a->rtt || !lifted(a->rtt, s->rtt));
 	int overflow = (s->phase == FAST_START || s->phase == ACTIVE_PROBE) &&
 		       b && raw && rtt && flat && !(s->flags & LIMITED) &&
 		       !(s->feedback & RANDOM) && !high && !shallow && d >= 32 &&
@@ -188,10 +191,10 @@ static int finish(struct cubo_state *s, const struct cubo_input *a)
 		   s->measured && (d < 8 || 4 * s->measured >= d) &&
 		   100ULL * a->srtt <= 125ULL * s->rtt)) {
 		f |= RANDOM;
-		int burst = s->phase == FAST_START && b && raw > b &&
+		int burst = s->phase == FAST_START && b && raw > b && !(s->flags & CLEAN) &&
 			    !(s->feedback & (RANDOM | MODERATE | SEVERE)) && d >= 32 && l * 4 >= d;
 		/* A delivery-limited drain must not re-credit the preceding overflow. */
-		if (!a->sample_lost && !burst && raw && p == raw && a->pacing_rate &&
+		if (!a->sample_lost && !burst && raw && a->pacing_rate &&
 		    !(s->phase == DRAIN && load(s->delivery)) &&
 		    a->ca < CUBO_CWR && !(s->flags & LIMITED)) {
 			u64 comp = smaller(raw * n / d, a->pacing_rate / 64);
@@ -211,8 +214,9 @@ static int finish(struct cubo_state *s, const struct cubo_input *a)
 	} else {
 		s->streak = 0;
 	}
-	int drop = d && p && !(s->flags & LIMITED) && s->phase != REF_RTT &&
-		   !(s->feedback & REFRESH) && high && p * 10 < b * 7;
+	int drop = d && p && !(s->flags & LIMITED) && !s->ref_echo &&
+		   s->phase != REF_RTT && !(s->feedback & REFRESH) &&
+		   high && p * 10 < b * 7;
 	if ((s->phase != FAST_START && shallow) || drop) {
 		if (load(s->suspect)) {
 			for (unsigned i = 0; i < 16; i++)
@@ -250,6 +254,7 @@ static int finish(struct cubo_state *s, const struct cubo_input *a)
 		}
 	}
 	s->shallow = shallow;
+	s->ref_echo = 0;
 	s->feedback = f;
 	s->flags &= ~(LIMITED | ECHO | ABOVE | CLEAN);
 	s->delivered = s->lost = s->high = s->measured = 0;
@@ -281,20 +286,24 @@ static u32 sample(struct cubo_state *s, const struct cubo_input *a,
 		s->flags |= LIMITED;
 	if (s->phase == DRAIN || s->phase == REF_RTT || (s->feedback & REFRESH))
 		s->flags |= ECHO;
-	if (a->acked > 65535U - s->delivered || a->lost > 65535U - s->lost) {
-		s->delivered /= 2;
-		s->lost /= 2;
-		s->measured /= 2;
-		s->high /= 2;
+	if (s->phase == REF_RTT || (s->feedback & REFRESH))
+		s->ref_echo = 1;
+	u32 d = a->acked, l = a->lost;
+	while (d > 65535U - s->delivered || l > 65535U - s->lost) {
+		s->delivered >>= 1;
+		s->lost >>= 1;
+		s->measured >>= 1;
+		s->high >>= 1;
+		d >>= 1;
+		l >>= 1;
 	}
-	u32 d = smaller(a->acked, 65535 - s->delivered);
 	s->delivered += d;
-	s->lost += smaller(a->lost, 65535 - s->lost);
-	if (r && d && !a->idle_restart) {
+	s->lost += l;
+	if (r && a->acked && !a->idle_restart) {
 		s->measured += d;
 		if (!lifted(r, base))
 			s->flags |= CLEAN;
-		if (r * 10 > base * 11 && ((d >= 16 && d * 8 >= s->delivered) ||
+		if (r * 10 > base * 11 && ((a->acked >= 16 && d * 8 >= s->delivered) ||
 		    10ULL * a->srtt > 11 * base || r > high))
 			s->flags |= ABOVE;
 		if (r > high)
@@ -365,7 +374,7 @@ static int brake(struct cubo_state *s, const struct cubo_input *a)
 	u32 unit = larger(1, base / 16);
 	int rising = a->rtt >= base + larger(2000, base / 40);
 	int sustained = rising && s->queued && span >= (s->queue_tick + 1U) * unit;
-	int signal = (rising && s->queued) || s->lost || a->lost;
+	int signal = rising && s->queued;
 	if (rising && !s->queued)
 		s->queue_tick = ((u64)span + unit - 1) / unit;
 	s->queued = rising;
@@ -402,10 +411,15 @@ static int brake(struct cubo_state *s, const struct cubo_input *a)
 	return sustained && a->inflight >= 32 && s->excess == EXCESS_WINDOWS;
 }
 
-static u32 probe_gain(const struct cubo_state *s)
+static u32 base_probe_gain(const struct cubo_state *s)
 {
 	static const u32 gains[] = {320, 410, 512, 614};
-	u32 g = s->flags & SOFT ? 307 : gains[s->step - 1];
+	return s->flags & SOFT ? 307 : gains[s->step];
+}
+
+static u32 probe_gain(const struct cubo_state *s)
+{
+	u32 g = base_probe_gain(s);
 	if (low_loss(s) && s->delivered >= 8 && !(s->flags & LIMITED) &&
 	    !(load(s->baseline) && 100ULL * load(s->raw_peak) >= 98ULL * load(s->baseline))) {
 		u32 den = 100 * s->delivered;
@@ -443,13 +457,13 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 	u8 f = s->feedback;
 	if (a->ca >= CUBO_CWR) {
 		if (s->phase != DRAIN || !(s->flags & SLOW)) {
-			s->step = 1;
+			s->step = 0;
 			enter(s, now, DRAIN, 1);
 		}
 		return;
 	}
 	if (overflowed) {
-		s->step = 1;
+		s->step = 0;
 		s->backoff = smaller(3, s->backoff + 1);
 		enter(s, now, DRAIN, 0);
 		store(s->delivery, v);
@@ -466,13 +480,13 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 	}
 	if (boundary && s->phase != DRAIN && ((f & DOWN) || s->shallow)) {
 		if (f & DOWN)
-			s->step = 1;
+			s->step = 0;
 		enter(s, now, CRUISE, 0);
 		return;
 	}
 	if (boundary && (f & SEVERE) && s->phase != DRAIN &&
 	    (s->phase != CRUISE || (f & HIGH))) {
-		s->step = 1;
+		s->step = 0;
 		enter(s, now, DRAIN, 1);
 		return;
 	}
@@ -490,6 +504,12 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 	case CRUISE: {
 		if (fresh)
 			s->feedback &= ~REFRESH;
+		u64 cap_t = smaller(0x7fffffffULL, 4 * r);
+		if (!(s->feedback & REFRESH) && t > cap_t)
+			s->since = now - (u32)cap_t;
+		u32 age = now - s->refreshed;
+		if (age >= 45000000U)
+			s->refreshed = now - 45000000U;
 		if (limited(a)) {
 			s->backoff = 0;
 			break;
@@ -500,7 +520,6 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 		}
 		if (a->ca != CUBO_OPEN && !probe)
 			break;
-		u32 age = now - s->refreshed;
 		u32 wait = larger(1 + s->backoff, s->flags & SLOW ? 2 : 1);
 		if (age >= 45000000 && 10ULL * a->srtt > 13 * r)
 			enter(s, now, REF_RTT, 0);
@@ -517,12 +536,12 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 		if ((boundary && (f & PERSIST)) || (a->rtt > r + larger(30000, r / 2) &&
 		    s->measured && 2 * s->high > s->measured)) {
 			s->backoff = smaller(3, s->backoff + 1);
-			s->step = 1;
+			s->step = 0;
 			enter(s, now, DRAIN, 1);
 			break;
 		}
 		if (4 * t >= 3 * r && brake(s, a)) {
-			s->step = 1;
+			s->step = 0;
 			light_drain(s, now);
 			break;
 		}
@@ -531,22 +550,29 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 				enter(s, now, CRUISE, 0);
 			break;
 		}
-		if (limited(a) || (f & MODERATE))
+		if (limited(a)) {
+			if (2 * t >= 3 * r)
+				enter(s, now, CRUISE, 0);
+			break;
+		}
+		if (f & MODERATE)
 			break;
 		u64 baseline = load(s->baseline);
+		u32 target_g = base_probe_gain(s);
 		if ((s->flags & SOFT) && t <= 2 * r && 10ULL * v >= 11 * baseline) {
 			s->flags &= ~SOFT;
 			s->backoff = 0;
 			enter(s, now, ACTIVE_PROBE, 0);
-		} else if (t >= r && 5120ULL * b >= baseline * (5120 + 13ULL * (probe_gain(s) - 256))) {
+		} else if (t >= r && 5120ULL * b >= baseline * (5120 + 13ULL * (target_g - 256))) {
 			s->backoff = 0;
-			s->step = smaller(4, s->step + 1);
+			s->step = smaller(3, s->step + 1);
 			enter(s, now, ACTIVE_PROBE, 0);
-		} else if (2 * t >= 3 * r) {
+		} else if (2 * t >= (s->flags & SOFT ? 4 : 3) * r) {
 			s->backoff = smaller(3, s->backoff + 1);
-			if (s->step > 1)
+			if (s->step > 0)
 				s->step--;
-			int queue = 20ULL * a->inflight > 21ULL * bdp || s->lost || lifted(a->rtt, r);
+			int loss_q = s->lost && !low_loss(s) && !(f & RANDOM);
+			int queue = 20ULL * a->inflight > 21ULL * bdp || loss_q || lifted(a->rtt, r);
 			enter(s, now, queue ? DRAIN : CRUISE, 0);
 		}
 		break;
@@ -644,7 +670,7 @@ static void output(struct cubo_state *s, const struct cubo_input *a, struct cubo
 
 void cubo_init(struct cubo_state *s, const struct cubo_input *a)
 {
-	*s = (struct cubo_state){.phase = FAST_START, .step = 1, .next = a->delivered,
+	*s = (struct cubo_state){.phase = FAST_START, .next = a->delivered,
 				 .since = a->now, .refreshed = a->now};
 }
 
@@ -652,6 +678,20 @@ void cubo_on_tx_start(struct cubo_state *s)
 {
 	if (s->rtt || s->bw)
 		s->idle = 1;
+}
+
+void cubo_on_loss(struct cubo_state *s, cubo_u32 cwnd)
+{
+	if (cwnd && !s->saved)
+		s->saved = cwnd;
+}
+
+void cubo_on_undo(struct cubo_state *s, cubo_u32 now)
+{
+	s->flags &= ~CUT;
+	s->saved = 0;
+	if (s->phase == DRAIN && (s->flags & SLOW))
+		enter(s, now, CRUISE, 0);
 }
 
 void cubo_on_ack(struct cubo_state *s, const struct cubo_input *a, struct cubo_output *o)

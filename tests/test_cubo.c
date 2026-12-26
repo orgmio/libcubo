@@ -31,26 +31,44 @@ static void early_brake(enum cubo_phase phase)
 		a.now += 10000;
 	}
 	for (unsigned i = 0; i <= 8; i++) {
-		a.lost = (phase == FAST_START && i == 8) ? 1 : 0;
+		a.rtt = (phase == FAST_START && i == 8) ? 165000 : 160000;
+		a.acked = (phase == FAST_START && i == 8) ? 160 : 320;
 		a.delivered += a.acked;
 		cubo_on_ack(&s, &a, &o);
 		assert(s.phase == phase);
 		if (i < 8)
 			assert(!s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
-		a.now += 10000;
+		if (phase == FAST_START && i == 7) {
+			/* 在第 7 拍与第 8 拍之间插入 5ms (< R/16=10ms) 排队首拍，
+			 * 把 320 包拆成 160+160，让第 8 拍凑满 40ms 短窗同时满足两拍排队
+			 * (signal=1) 但尚未满 R/16。 */
+			a.now += 5000;
+			a.rtt = 165000;
+			a.acked = 160;
+			a.delivered += a.acked;
+			cubo_on_ack(&s, &a, &o);
+			assert(s.phase == phase && !s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
+			a.now += 5000;
+		} else {
+			a.now += 10000;
+		}
 	}
-	a.lost = 0;
-	if (phase == FAST_START)
+	a.acked = 320;
+	if (phase == FAST_START) {
 		assert(o.pacing_rate == 62500000 / 64 * 64);
-	else
+		a.rtt = 165000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	} else {
 		assert(o.cwnd >= 4 * o.bdp);
-	a.rtt += 5000;
-	a.delivered += a.acked;
-	cubo_on_ack(&s, &a, &o);
-	assert(s.phase == phase);
-	a.now += 10000;
-	a.delivered += a.acked;
-	cubo_on_ack(&s, &a, &o);
+		a.rtt = 165000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		assert(s.phase == phase);
+		a.now += 10000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	}
 	assert(s.phase == DRAIN && o.pacing_rate == 37500000);
 	a.inflight = 100;
 	a.now += 10000;
@@ -70,7 +88,7 @@ static void brake_guards(void)
 	};
 	cubo_init(&s, &a);
 	s.phase = ACTIVE_PROBE;
-	s.step = 2;
+	s.step = 1;
 	s.since = a.now;
 	for (unsigned i = 1; i <= 18; i++) {
 		a.now = i * 5000; /* <= 90 ms < 1 R */
@@ -79,7 +97,7 @@ static void brake_guards(void)
 		cubo_on_ack(&s, &a, &o);
 		assert(s.phase == ACTIVE_PROBE && !s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
 	}
-	/* 无排队无丢包的高 BDP FAST_START 不得因累计 8 窗锁死 ceiling。 */
+	/* 无排队（含纯随机丢包）的高 BDP FAST_START 不得因累计 8 窗锁死 ceiling。 */
 	a = (struct cubo_input){
 		.now = 0, .rtt = 120000, .srtt = 120000, .mss = 1250,
 		.acked = 100, .sample = 2400, .ack_span = 120000,
@@ -88,10 +106,131 @@ static void brake_guards(void)
 	cubo_init(&s, &a);
 	for (unsigned i = 0; i < 40; i++) {
 		a.now += 10000;
+		a.lost = (i % 4 == 0) ? 5 : 0; /* 5% 无排队随机丢包 */
 		a.delivered += a.acked;
 		cubo_on_ack(&s, &a, &o);
 		assert(s.phase == FAST_START && !s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
+		assert(o.cwnd >= 4 * o.bdp);
 	}
+}
+
+/* 满载巡航 (cwnd = 4 BDP, inflight ≈ 1 BDP) 波动不得误判低负载而污染基线 RTT。 */
+static void measure_full_load_guard(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 800, .sample = 800, .ack_span = 100000,
+		.inflight = 800, .cwnd = 3200, .pacing_rate = 10000000,
+	};
+	cubo_init(&s, &a);
+	a.now = 100000;
+	a.delivered = 800;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.rtt == 100000 && o.bdp == 800);
+	s.phase = CRUISE;
+	s.since = a.now;
+	a.cwnd = 3200; /* 4 * BDP -> old cwnd/4 == 800 == full load */
+	a.rtt = 120000;
+	a.srtt = 115000;
+	for (unsigned i = 0; i < 12; i++) {
+		a.now += 5000;
+		a.inflight = (i & 1) ? 790 : 810; /* 绕 1.0 BDP 上下波动 */
+		a.acked = 40;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	}
+	assert(s.rtt == 100000 && s.samples == 0);
+}
+
+/* cubo_on_loss 在内核降 cwnd=1 前保存窗口；cubo_on_undo 解除虚假慢排空与 CUT。 */
+static void loss_undo_hooks(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 800, .sample = 800, .ack_span = 100000,
+		.inflight = 800, .cwnd = 2000, .pacing_rate = 10000000,
+	};
+	cubo_init(&s, &a);
+	a.now = 100000;
+	a.delivered = 800;
+	cubo_on_ack(&s, &a, &o);
+	/* 模拟 tcp_enter_loss(): 先触发 set_state(TCP_CA_Loss)，随后内核将 snd_cwnd 降为 1。 */
+	cubo_on_loss(&s, 2000);
+	a.now += 100000;
+	a.ca = CUBO_LOSS;
+	a.cwnd = 1;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	assert(o.reduced && o.ssthresh == 1700 && s.phase == DRAIN);
+	/* 模拟虚假超时恢复：撤销 CUT 与慢排空。 */
+	cubo_on_undo(&s, a.now + 10000);
+	assert(s.phase == CRUISE && s.saved == 0);
+	a.now += 20000;
+	a.ca = CUBO_CWR;
+	a.cwnd = 1800;
+	cubo_on_ack(&s, &a, &o);
+	assert(o.reduced && o.ssthresh == 1530);
+}
+
+/* 稳定长连接跨越 71.58 分钟不回绕 age；LFN 超过 u16 包数时等比例缩放保比例。 */
+static void long_conn_wrap_and_u16_scale(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 800, .sample = 800, .ack_span = 100000,
+		.inflight = 800, .cwnd = 3200, .pacing_rate = 10000000,
+	};
+	cubo_init(&s, &a);
+	a.now = 100000;
+	a.delivered = 800;
+	cubo_on_ack(&s, &a, &o);
+	s.phase = CRUISE;
+	s.since = a.now;
+	/* 每次推进 10 分钟（600s），RTT 略高于基线但不超 1.3R，跨过 72 分钟（> 2^32 us），
+	 * 保持 age 饱和 >= 45s 而不回绕归零。 */
+	a.rtt = 105000;
+	a.srtt = 105000;
+	for (unsigned i = 0; i < 8; i++) {
+		a.now += 600000000U;
+		a.app_limited = 1;
+		a.acked = 10;
+		a.delivered += 10;
+		cubo_on_ack(&s, &a, &o);
+	}
+	assert(s.phase == CRUISE);
+	a.app_limited = 0;
+	a.now += 100000;
+	a.srtt = 140000;
+	a.rtt = 140000;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == REF_RTT);
+
+	/* 10 Gbps LFN 单轮 120,000 包（跨越 u16 65535），10% 丢包比例应保持稳定。 */
+	a = (struct cubo_input){
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.ack_span = 100000, .inflight = 100000, .cwnd = 200000,
+		.pacing_rate = 1500000000ULL,
+	};
+	cubo_init(&s, &a);
+	for (unsigned i = 0; i < 4; i++) {
+		a.now += 20000;
+		a.acked = 27000;
+		a.lost = 3000;
+		a.sample = 27000;
+		a.prior = 0; /* 保持在同一轮 */
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	}
+	/* 真实丢包比 l/(d+l) = 10%，等比例缩放后误差应很小（9%~11%）。 */
+	unsigned total = s.delivered + s.lost;
+	assert(total > 0 && s.lost * 100 >= total * 9 && s.lost * 100 <= total * 11);
 }
 
 /* REF_RTT 在 RTT 上移 >30% 或超时无样本时均不得活锁，并应在 3 次冷却后完成上调。 */
@@ -214,6 +353,9 @@ int main(void)
 	early_brake(FAST_START);
 	early_brake(ACTIVE_PROBE);
 	brake_guards();
+	measure_full_load_guard();
+	loss_undo_hooks();
+	long_conn_wrap_and_u16_scale();
 	ref_rtt_cooldown();
 	tx_start_idle();
 	limited_feedback();

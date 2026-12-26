@@ -85,7 +85,7 @@ static void flat_rtt_overflow(void)
 		a.prior = a.delivered;
 		a.delivered += a.acked;
 		cubo_on_ack(&s, &a, &o);
-		assert(!o.compensated && s.phase == DRAIN && s.step == 1);
+		assert(!o.compensated && s.phase == DRAIN && s.step == 0);
 		assert(o.bdp == 980 && o.cwnd == 1470 && o.pacing_rate == 191406ULL * 60);
 		a.lost = 0;
 		a.inflight = 980;
@@ -106,7 +106,7 @@ static void flat_rtt_overflow(void)
 	reset();
 	tick(); /* Establish s.bw before entering ACTIVE_PROBE */
 	s.phase = ACTIVE_PROBE;
-	s.step = 3;
+	s.step = 2;
 	s.since = a.now;
 	pack(s.baseline, o.bandwidth);
 	cubo_u32 start_deliv = a.delivered;
@@ -132,7 +132,7 @@ static void flat_rtt_overflow(void)
 	a.prior = start_deliv;
 	a.delivered += a.acked;
 	cubo_on_ack(&s, &a, &o);
-	assert(!o.compensated && s.phase == DRAIN && s.step == 1 && !(s.feedback & 8));
+	assert(!o.compensated && s.phase == DRAIN && s.step == 0 && !(s.feedback & 8));
 	assert(o.bandwidth == 195312 && o.pacing_rate == 195312ULL * 60);
 
 	puts("PASS flat RTT overflow, multi-ACK boundary, missing sample_lost, loss and flight boundaries");
@@ -198,7 +198,7 @@ static void physical_delivery(void)
 	reset();
 	tick();
 	s.phase = ACTIVE_PROBE;
-	s.step = 1;
+	s.step = 0;
 	s.since = a.now;
 	pack(s.baseline, s.bw);
 	a.now += 100000;
@@ -408,12 +408,12 @@ static void wan_realistic(void)
 	cubo_init(&s, &a);
 	tick();
 	s.phase = ACTIVE_PROBE;
-	s.step = 2;
+	s.step = 1;
 	s.since = a.now;
 	pack(s.baseline, s.bw);
 	tick();
 	assert(o.bdp == 4000 && o.cwnd >= 4 * o.bdp);
-	s.step = 4;
+	s.step = 3;
 	tick();
 	assert(o.cwnd >= 4 * o.bdp);
 
@@ -433,6 +433,176 @@ static void wan_realistic(void)
 	puts("PASS WAN recovery SACK/jitter, high-RTT probe cwnd, non-queued 10% loss probe");
 }
 
+static void probe_and_finish_fixes(void)
+{
+	/* 1. 50% random loss scale-up (80 -> 120 Mbps): base gain threshold succeeds
+	 * without being blocked by dynamic loss gain, and failed probe does not DRAIN. */
+	reset();
+	tick(); /* settle s.bw = 156250 before setting backoff */
+	s.phase = CRUISE;
+	s.backoff = 2;
+	s.since = a.now;
+	a.sample = a.acked = 400;
+	a.lost = 400;
+	o.pacing_rate = 20000000;
+	tick(); /* accumulate 50% random loss round */
+	tick(); /* finish() in CRUISE marks RANDOM and records raw_base = 78125 (40 Mbps) */
+	assert((s.feedback & 8) && unpack(s.raw_base) == 78125);
+	s.phase = ACTIVE_PROBE;
+	s.step = 0;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.sample = a.acked = 600;
+	a.lost = 600;
+	o.pacing_rate = 25000000;
+	tick();
+	assert(s.phase == ACTIVE_PROBE && s.step == 1 && o.bandwidth == 234375);
+
+	/* Failed probe under pure random loss (no queue) returns to CRUISE, not DRAIN. */
+	reset();
+	tick();
+	s.phase = CRUISE;
+	s.backoff = 2;
+	s.since = a.now;
+	a.sample = a.acked = 400;
+	a.lost = 400;
+	o.pacing_rate = 20000000;
+	tick();
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.step = 0;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.inflight = 800;
+	o.pacing_rate = 25000000;
+	tick();
+	tick(); /* t = 2 R >= 1.5 R */
+	assert(s.phase == CRUISE);
+
+	/* 2. ACTIVE_PROBE tolerates brief early app_limited (< 1.5 R), and exits
+	 * cleanly to CRUISE without penalty once limited persists to 1.5 R. */
+	reset();
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.step = 2;
+	s.backoff = 0;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.app_limited = 1;
+	tick(); /* t = 1 R < 1.5 R: brief limited does not abort probe */
+	assert(s.phase == ACTIVE_PROBE && s.step == 2 && s.backoff == 0);
+	tick(); /* t = 2 R >= 1.5 R: persistent limited exits cleanly to CRUISE */
+	assert(s.phase == CRUISE && s.step == 2 && s.backoff == 0);
+	a.app_limited = 0;
+
+	/* 3. SOFT policer probe survives to 2 R and clears on >=10% delivery growth at 1.8 R. */
+	reset();
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.flags |= 64; /* SOFT */
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.now += 160000; /* 1.6 R > 1.5 R but < 2 R */
+	a.prior = a.delivered - 1;
+	a.delivered += 40;
+	a.acked = 40;
+	a.sample = 800;
+	a.lost = 0;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == ACTIVE_PROBE && (s.flags & 64));
+	a.now += 20000; /* 1.8 R <= 2 R */
+	a.sample = 890; /* > 1.10 * 800 */
+	a.delivered += 40;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == ACTIVE_PROBE && !(s.flags & 64));
+
+	/* 4. Multi-ACK round finish() still applies full-round compensation even if
+	 * an early ACK had minor partial compensation (p > raw). */
+	reset();
+	tick();
+	s.phase = CRUISE;
+	a.pacing_rate = 10000000;
+	a.sample_lost = 0;
+	cubo_u32 rstart = a.delivered;
+	/* Early ACK: 20 acked, 1 lost (5%) -> minor partial comp sets peak > raw_peak. */
+	a.now += 20000;
+	a.acked = 20;
+	a.lost = 1;
+	a.sample = 640;
+	a.prior = rstart - 1;
+	a.delivered += 20;
+	cubo_on_ack(&s, &a, &o);
+	/* Remaining ACKs bring round total to 640 acked + 160 lost (20% loss). */
+	a.now += 40000;
+	a.acked = 620;
+	a.lost = 159;
+	a.sample = 640;
+	a.delivered += 620;
+	cubo_on_ack(&s, &a, &o);
+	/* Boundary ACK settles round: full 20% comp must preserve B = 156250 (80 Mbps). */
+	a.now += 40000;
+	a.acked = 20;
+	a.lost = 0;
+	a.sample = 640;
+	a.prior = rstart;
+	a.delivered += 20;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.bw == 156250);
+
+	/* 5. Exiting REF_RTT mid-round must not trigger false drop candidate on round finish. */
+	reset();
+	tick();
+	s.phase = REF_RTT;
+	s.since = a.now;
+	rstart = a.delivered;
+	a.now += 20000;
+	a.acked = 200;
+	a.sample = 200; /* low rate from REF_RTT pacing/cwnd reduction */
+	a.rtt = 140000;
+	a.srtt = 140000;
+	a.prior = rstart - 1;
+	a.delivered += 200;
+	cubo_on_ack(&s, &a, &o);
+	/* Timeout REF_RTT -> CRUISE before round boundary. */
+	a.now += 300000;
+	a.acked = 200;
+	a.sample = 200;
+	a.delivered += 200;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == CRUISE);
+	a.now += 20000;
+	a.prior = rstart;
+	a.delivered += 200;
+	cubo_on_ack(&s, &a, &o);
+	assert(!unpack(s.suspect));
+
+	/* 6. Flat-RTT 25% random loss during FAST_START (CLEAN set) must not be
+	 * misclassified as startup overflow burst in finish(). */
+	reset();
+	tick();
+	a.sample_lost = 0;
+	a.pacing_rate = 30000000;
+	a.rtt = 100000;
+	rstart = a.delivered;
+	a.now += 50000;
+	a.acked = 880;
+	a.lost = 220;
+	a.sample = 880;
+	a.prior = rstart - 1;
+	a.delivered += 880;
+	cubo_on_ack(&s, &a, &o);
+	a.now += 50000;
+	a.acked = 40;
+	a.lost = 0;
+	a.sample = 880;
+	a.prior = rstart;
+	a.delivered += 40;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.bw > 171875); /* compensated above raw 88 Mbps */
+
+	puts("PASS high-loss probe, limited exit, SOFT 2R, multi-ACK comp, ref_echo, flat burst");
+}
+
 int main(void)
 {
 	recovery_probe();
@@ -441,6 +611,7 @@ int main(void)
 	flat_rtt_overflow();
 	physical_delivery();
 	loss_budget();
+	probe_and_finish_fixes();
 	reset();
 	for (int i = 0; i < 16 && s.phase != ACTIVE_PROBE; i++)
 		tick();
@@ -464,7 +635,7 @@ int main(void)
 	a.sample = 1100;
 	tick();
 	tick();
-	assert(s.step == 1 && !o.reduced && o.cwnd >= a.cwnd);
+	assert(s.step == 0 && !o.reduced && o.cwnd >= a.cwnd);
 	a.srtt = 100000;
 	a.ca = CUBO_CWR;
 	tick();
@@ -609,7 +780,7 @@ int main(void)
 	reset();
 	tick();
 	s.phase = ACTIVE_PROBE;
-	s.step = 2;
+	s.step = 1;
 	s.since = a.now;
 	pack(s.baseline, s.bw);
 	a.now += 10000;

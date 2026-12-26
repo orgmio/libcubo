@@ -14,10 +14,15 @@ ccflags-y += -DCUBO_VERSION=\"$(CUBO_VERSION)\"
 
 # Probe target kernel tcp_congestion_ops ABI directly from net/tcp.h so distro
 # backports and 7.0 vs 7.1+ transitions build without version-number guesswork.
-CUBO_INC_CANDS := $(patsubst -I%,%,$(filter -I%,$(LINUXINCLUDE))) $(srctree)/include $(objtree)/include
+CUBO_ISYS_DIRS := $(shell printf '%s\n' $(LINUXINCLUDE) | awk '/^-isystem$$/{if (getline > 0) print; next} /^-isystem/{print substr($$0, 9)}')
+CUBO_INC_CANDS := $(patsubst -I%,%,$(filter -I%,$(LINUXINCLUDE))) $(CUBO_ISYS_DIRS) $(srctree)/include $(objtree)/include
 CUBO_TCP_H := $(firstword $(wildcard $(addsuffix /net/tcp.h,$(CUBO_INC_CANDS))))
 
-ifneq ($(CUBO_TCP_H),)
+ifeq ($(CUBO_TCP_H),)
+ifeq ($(filter clean%,$(MAKECMDGOALS)),)
+$(error Could not locate net/tcp.h in $(CUBO_INC_CANDS) for Cubo ABI probing)
+endif
+else
 ccflags-y += -DCUBO_KBUILD_PROBED=1
 ifeq ($(shell grep -qE '\*cwnd_event_tx_start' "$(CUBO_TCP_H)" && echo 1),1)
 ccflags-y += -DCUBO_HAVE_CWND_EVENT_TX_START=1
@@ -33,10 +38,5 @@ ifeq ($(shell grep -qw "tcp_snd_cwnd_set" "$(CUBO_TCP_H)" && echo 1),1)
 ccflags-y += -DCUBO_HAVE_TCP_SND_CWND=1
 else
 ccflags-y += -DCUBO_HAVE_TCP_SND_CWND=0
-endif
-ifeq ($(shell grep -qw "min_tso_segs" "$(CUBO_TCP_H)" && echo 1),1)
-ccflags-y += -DCUBO_HAVE_MIN_TSO_SEGS=1
-else
-ccflags-y += -DCUBO_HAVE_MIN_TSO_SEGS=0
 endif
 endif

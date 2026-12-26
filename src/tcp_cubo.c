@@ -43,7 +43,7 @@ static void cubo_init_pacing_rate(struct sock *sk)
 	bw = (div_u64(bw, rtt) * 896ULL) >> 8;
 	bw = min_t(u64, bw, READ_ONCE(sk->sk_max_pacing_rate));
 	bw = max_t(u64, bw, 1ULL);
-	WRITE_ONCE(sk->sk_pacing_rate, (unsigned long)min_t(u64, bw, ULONG_MAX));
+	WRITE_ONCE(sk->sk_pacing_rate, (unsigned long)min_t(u64, bw, ULONG_MAX - 1));
 }
 
 static void cubo_tcp_init(struct sock *sk)
@@ -59,23 +59,51 @@ static void cubo_tcp_init(struct sock *sk)
 	cubo_init_pacing_rate(sk);
 }
 
-#if CUBO_HAVE_CWND_EVENT_TX_START
-static void cubo_tx_start(struct sock *sk)
+static void cubo_handle_tx_start(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
+	struct cubo_state *state = inet_csk_ca(sk);
 
-	if (tp->app_limited && tp->delivered)
-		cubo_on_tx_start(inet_csk_ca(sk));
+	if (!tp->app_limited || !tp->delivered)
+		return;
+	cubo_on_tx_start(state);
+	if (state->bw) {
+		unsigned long cur = READ_ONCE(sk->sk_pacing_rate);
+		u64 base = min_t(u64, (u64)state->bw * 64ULL,
+				 READ_ONCE(sk->sk_max_pacing_rate));
+
+		base = min_t(u64, base, (u64)(ULONG_MAX - 1));
+		if (base && (cur == ~0UL || cur > base))
+			WRITE_ONCE(sk->sk_pacing_rate, (unsigned long)base);
+	}
+}
+
+#if defined(CUBO_HAVE_CWND_EVENT_TX_START) && CUBO_HAVE_CWND_EVENT_TX_START
+static void cubo_tx_start(struct sock *sk)
+{
+	cubo_handle_tx_start(sk);
 }
 #else
 static void cubo_cwnd_event(struct sock *sk, enum tcp_ca_event ev)
 {
-	const struct tcp_sock *tp = tcp_sk(sk);
-
-	if (ev == CA_EVENT_TX_START && tp->app_limited && tp->delivered)
-		cubo_on_tx_start(inet_csk_ca(sk));
+	if (ev == CA_EVENT_TX_START)
+		cubo_handle_tx_start(sk);
 }
 #endif
+
+static void cubo_set_state(struct sock *sk, u8 new_state)
+{
+	const struct tcp_sock *tp = tcp_sk(sk);
+
+	if (new_state == TCP_CA_Loss)
+		cubo_on_loss(inet_csk_ca(sk), max(tcp_snd_cwnd(tp), tp->prior_cwnd));
+}
+
+static u32 cubo_undo_cwnd(struct sock *sk)
+{
+	cubo_on_undo(inet_csk_ca(sk), (u32)tcp_sk(sk)->tcp_mstamp);
+	return tcp_reno_undo_cwnd(sk);
+}
 
 /* TCP asks for a threshold before cong_control sees the loss sample.
  * Preserve the current value until the core issues a one-shot reduction. */
@@ -85,7 +113,7 @@ static u32 cubo_ssthresh(struct sock *sk)
 }
 
 static void cubo_control(struct sock *sk,
-#if CUBO_HAVE_CONG_CONTROL_FLAGS
+#if defined(CUBO_HAVE_CONG_CONTROL_FLAGS) && CUBO_HAVE_CONG_CONTROL_FLAGS
 			 u32 ack, int flag,
 #endif
 			 const struct rate_sample *rs)
@@ -116,11 +144,13 @@ static void cubo_control(struct sock *sk,
 		.app_limited = rs->is_app_limited,
 	};
 
-#if CUBO_HAVE_CONG_CONTROL_FLAGS
+#if defined(CUBO_HAVE_CONG_CONTROL_FLAGS) && CUBO_HAVE_CONG_CONTROL_FLAGS
 	(void)ack;
 	(void)flag;
 #endif
-	in.rwnd_limited = window < in.cwnd && (!window || rs->prior_in_flight >= window);
+	in.rwnd_limited = window < in.cwnd &&
+			  (!window || (rs->prior_in_flight >= 0 &&
+				       (u32)rs->prior_in_flight >= window));
 	if (rs->interval_us > 0 && rs->delivered > 0) {
 		in.sample = rs->delivered;
 		in.send_span = rs->snd_interval_us > 0 ?
@@ -138,7 +168,7 @@ static void cubo_control(struct sock *sk,
 		WRITE_ONCE(tp->snd_ssthresh, out.ssthresh);
 	if (out.pacing_rate)
 		WRITE_ONCE(sk->sk_pacing_rate,
-			   (unsigned long)min_t(u64, out.pacing_rate, ULONG_MAX));
+			   (unsigned long)min_t(u64, out.pacing_rate, ULONG_MAX - 1));
 }
 
 static struct tcp_congestion_ops cubo_ops __read_mostly = {
@@ -147,8 +177,9 @@ static struct tcp_congestion_ops cubo_ops __read_mostly = {
 	.init = cubo_tcp_init,
 	.cong_control = cubo_control,
 	.ssthresh = cubo_ssthresh,
-	.undo_cwnd = tcp_reno_undo_cwnd,
-#if CUBO_HAVE_CWND_EVENT_TX_START
+	.set_state = cubo_set_state,
+	.undo_cwnd = cubo_undo_cwnd,
+#if defined(CUBO_HAVE_CWND_EVENT_TX_START) && CUBO_HAVE_CWND_EVENT_TX_START
 	.cwnd_event_tx_start = cubo_tx_start,
 #else
 	.cwnd_event = cubo_cwnd_event,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-VERSION := 2.0.7
+VERSION := 2.0.8
 KVER ?= $(shell uname -r)
 KDIR ?= /lib/modules/$(KVER)/build
 PWD  := $(CURDIR)
@@ -27,7 +27,7 @@ test:
 	CC="$(CC)" CXX="$(CXX)" ./tests/gate.sh
 
 test-wan:
-	CC="$(CC)" ./tests/gate.sh --wan
+	CC="$(CC)" SANITIZE="$(SANITIZE)" ./tests/gate.sh --wan
 
 test-sanitize:
 	CC="$(CC)" CXX="$(CXX)" SANITIZE=1 ./tests/gate.sh
@@ -38,7 +38,7 @@ clean:
 	@if [ -d "$(KDIR)" ]; then \
 		$(MAKE) -C "$(KDIR)" M="$(PWD)" clean; \
 	fi
-	rm -f tests/test_cubo.out src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
+	rm -f dkms.conf tests/test_cubo.out src/*.o src/.*.cmd *.o *.ko *.mod *.mod.c *.mod.o modules.order Module.symvers
 	rm -rf .tmp_versions
 
 install: module

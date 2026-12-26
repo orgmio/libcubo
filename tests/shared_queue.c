@@ -101,7 +101,7 @@ static int run(unsigned initial, unsigned final, unsigned limit, unsigned loss,
 			}
 			if (trace)
 				printf("ms=%u phase=%u step=%u B=%.2f comp=%u tx=%u retry=%u rx=%u lost=%u q=%u cwnd=%u\n",
-				       time, s.phase, s.step, o.bandwidth * 0.000512,
+				       time, s.phase, s.step + 1, o.bandwidth * 0.000512,
 				       o.compensated, tx, retry, rx, lost, q, a.cwnd);
 		}
 		unsigned noise = 0;
@@ -253,6 +253,120 @@ static int public_wan(void)
 	return fail;
 }
 
+static double cbrt_approx(double x)
+{
+	double y = x > 1.0 ? x : 1.0;
+	for (int i = 0; i < 16; i++)
+		y = (2.0 * y + x / (y * y)) / 3.0;
+	return y;
+}
+
+/* Shallow-queue (0.25 BDP) shared bottleneck competition: CUBIC starts first (10 s)
+ * to fill the pipe, then Cubo joins for 50 s (BENCHMARK T10 staggered start). */
+static int compete_cubic(void)
+{
+	const unsigned cap = 100, ms = 100, limit = 250, slots = cap * ms / 10;
+	struct cubo_state s;
+	struct cubo_input a = {.mss = 1250, .cwnd = 10};
+	struct cubo_output o = {0};
+	unsigned q_cubo = 0, q_cubic = 0, pending_cubo = 0;
+	unsigned rx_cubo_tot = 0, rx_cubic_tot = 0, sent_cubo = 0, sent_cubic = 0;
+	unsigned cubic_cwnd = 10, cubic_ssthresh = 0x7fffffffU;
+	double cubic_wmax = 0.0, cubic_epoch_s = 0.0, cubic_k = 0.0;
+	int cubo_started = 0;
+	for (unsigned time = 0; time < 60000; time += ms) {
+		if (time == 10000) {
+			a.now = time * 1000;
+			cubo_init(&s, &a);
+			cubo_started = 1;
+		}
+		unsigned tx_cubo = 0;
+		if (cubo_started) {
+			unsigned budget_cubo = o.pacing_rate ? o.pacing_rate * ms / 1250000 : a.cwnd;
+			tx_cubo = min(budget_cubo, a.cwnd > q_cubo ? a.cwnd - q_cubo : 0);
+			unsigned retry = min(tx_cubo, pending_cubo);
+			pending_cubo -= retry;
+			sent_cubo += tx_cubo;
+		}
+		unsigned tx_cubic = cubic_cwnd > q_cubic ? cubic_cwnd - q_cubic : 0;
+		sent_cubic += tx_cubic;
+		unsigned tot_in = q_cubo + tx_cubo + q_cubic + tx_cubic;
+		unsigned tot_rx = min(tot_in, slots);
+		unsigned tot_rem = tot_in - tot_rx;
+		unsigned tot_drop = tot_rem > limit ? tot_rem - limit : 0;
+		unsigned share_cubo = tot_in ? (unsigned)(((cubo_u64)(q_cubo + tx_cubo) * tot_rx + tot_in / 2) / tot_in) : 0;
+		if (share_cubo > tot_rx)
+			share_cubo = tot_rx;
+		unsigned share_cubic = tot_rx - share_cubo;
+		unsigned tx_tot = tx_cubo + tx_cubic;
+		unsigned drop_cubo = tx_tot ?
+				     (unsigned)(((cubo_u64)tx_cubo * tot_drop + tx_tot / 2) / tx_tot) : 0;
+		if (drop_cubo > tot_drop)
+			drop_cubo = tot_drop;
+		unsigned drop_cubic = tot_drop - drop_cubo;
+		unsigned avail_cubo = q_cubo + tx_cubo - share_cubo;
+		if (drop_cubo > avail_cubo) {
+			drop_cubic += drop_cubo - avail_cubo;
+			drop_cubo = avail_cubo;
+		}
+		unsigned avail_cubic = q_cubic + tx_cubic - share_cubic;
+		if (drop_cubic > avail_cubic) {
+			drop_cubo += drop_cubic - avail_cubic;
+			drop_cubic = avail_cubic;
+		}
+		q_cubo = avail_cubo - drop_cubo;
+		q_cubic = avail_cubic - drop_cubic;
+		if (cubo_started) {
+			pending_cubo += drop_cubo;
+			rx_cubo_tot += share_cubo;
+			rx_cubic_tot += share_cubic;
+			unsigned rtt_us = ms * 1000 + (q_cubo + q_cubic) * 10000 / cap;
+			a.now = (time + ms) * 1000;
+			a.rtt = rtt_us;
+			a.srtt = a.srtt ? (7 * a.srtt + a.rtt) / 8 : a.rtt;
+			a.prior = a.delivered;
+			a.delivered += share_cubo;
+			a.acked = a.sample = share_cubo;
+			a.lost = drop_cubo;
+			a.inflight = q_cubo + share_cubo;
+			a.ack_span = ms * 1000;
+			a.sample_lost = drop_cubo;
+			a.pacing_rate = o.pacing_rate;
+			cubo_on_ack(&s, &a, &o);
+			a.cwnd = o.cwnd;
+		}
+		/* Simplified RFC 8312 CUBIC (beta=0.7, C=0.4). */
+		double now_s = (time + ms) / 1000.0;
+		if (drop_cubic) {
+			cubic_wmax = cubic_cwnd < cubic_wmax ? cubic_cwnd * 0.85 : cubic_cwnd;
+			cubic_cwnd = (unsigned)(cubic_cwnd * 0.7);
+			if (cubic_cwnd < 4)
+				cubic_cwnd = 4;
+			cubic_ssthresh = cubic_cwnd;
+			cubic_epoch_s = now_s;
+			cubic_k = cbrt_approx(cubic_wmax * 0.3 / 0.4);
+		} else if (cubic_cwnd < cubic_ssthresh) {
+			cubic_cwnd += share_cubic;
+		} else {
+			double t = now_s - cubic_epoch_s + 0.1;
+			double d = t - cubic_k;
+			double target = 0.4 * d * d * d + cubic_wmax;
+			double w_reno = cubic_cwnd + 1.0;
+			if (target < w_reno)
+				target = w_reno;
+			cubic_cwnd = target > cubic_cwnd ? (unsigned)target : cubic_cwnd + 1;
+		}
+	}
+	double mbps_cubo = rx_cubo_tot * 10.0 / 50000.0;
+	double mbps_cubic = rx_cubic_tot * 10.0 / 50000.0;
+	/* FLOW.md section 6 gate: Cubo >= 45 Mbps and not locked by soft_policer.
+	 * Note: CUBIC share is also printed for fairness visibility (BENCHMARK T10/T12). */
+	int pass = mbps_cubo >= 45.0 && !(s.flags & 64);
+	printf("%s shallow compete (0.25 BDP, 100 Mbps, 50s overlap): cubo=%.2f Mbps cubic=%.2f Mbps soft=%u sent=%u/%u\n",
+	       pass ? "PASS" : "FAIL", mbps_cubo, mbps_cubic, !!(s.flags & 64), sent_cubo, sent_cubic);
+	return !pass;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "--wan"))
@@ -265,5 +379,6 @@ int main(int argc, char **argv)
 	for (unsigned i = 1; i <= 5; i += 2)
 		fail |= run(100, 100, 1000, i, 0);
 	fail |= run(100, 100, 400, 0, DRIFT);
+	fail |= compete_cubic();
 	return fail | public_wan();
 }
