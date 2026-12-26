@@ -14,8 +14,24 @@ static void early_brake(enum cubo_phase phase)
 		.ack_span = 160000, .cwnd = 8000, .inflight = 2048, .pacing_rate = 60000000,
 	};
 	cubo_init(&s, &a);
-	s.phase = phase;
+	if (phase == ACTIVE_PROBE) {
+		/* 先建立基线带宽 B，避免 ACTIVE_PROBE 在 t=1R 因 baseline==0 误判连击成功。 */
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		a.now += 10000;
+		a.prior = a.delivered;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		s.phase = ACTIVE_PROBE;
+		s.since = a.now - a.rtt * 3 / 4;
+		s.sampling = s.windows = s.excess = s.queued = 0;
+		s.baseline[0] = s.bw;
+		s.baseline[1] = s.bw >> 8;
+		s.baseline[2] = s.bw >> 16;
+		a.now += 10000;
+	}
 	for (unsigned i = 0; i <= 8; i++) {
+		a.lost = (phase == FAST_START && i == 8) ? 1 : 0;
 		a.delivered += a.acked;
 		cubo_on_ack(&s, &a, &o);
 		assert(s.phase == phase);
@@ -23,6 +39,7 @@ static void early_brake(enum cubo_phase phase)
 			assert(!s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
 		a.now += 10000;
 	}
+	a.lost = 0;
 	if (phase == FAST_START)
 		assert(o.pacing_rate == 62500000 / 64 * 64);
 	else
@@ -39,6 +56,137 @@ static void early_brake(enum cubo_phase phase)
 	a.now += 10000;
 	cubo_on_ack(&s, &a, &o);
 	assert(s.phase == CRUISE);
+}
+
+/* ACTIVE_PROBE 前 1 R 不得因旧巡航回包触发短窗制动，无排队 FAST_START 不锁 ceiling。 */
+static void brake_guards(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 40, .sample = 800, .ack_span = 100000,
+		.inflight = 2400, .cwnd = 4000, .pacing_rate = 16000000,
+	};
+	cubo_init(&s, &a);
+	s.phase = ACTIVE_PROBE;
+	s.step = 2;
+	s.since = a.now;
+	for (unsigned i = 1; i <= 18; i++) {
+		a.now = i * 5000; /* <= 90 ms < 1 R */
+		a.rtt = (i >= 11 && i <= 14) ? 103000 : 100000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		assert(s.phase == ACTIVE_PROBE && !s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
+	}
+	/* 无排队无丢包的高 BDP FAST_START 不得因累计 8 窗锁死 ceiling。 */
+	a = (struct cubo_input){
+		.now = 0, .rtt = 120000, .srtt = 120000, .mss = 1250,
+		.acked = 100, .sample = 2400, .ack_span = 120000,
+		.inflight = 3000, .cwnd = 8000, .pacing_rate = 60000000,
+	};
+	cubo_init(&s, &a);
+	for (unsigned i = 0; i < 40; i++) {
+		a.now += 10000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+		assert(s.phase == FAST_START && !s.ceiling[0] && !s.ceiling[1] && !s.ceiling[2]);
+	}
+}
+
+/* REF_RTT 在 RTT 上移 >30% 或超时无样本时均不得活锁，并应在 3 次冷却后完成上调。 */
+static void ref_rtt_cooldown(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 800, .sample = 800, .ack_span = 100000,
+		.inflight = 800, .cwnd = 1000, .pacing_rate = 10000000,
+	};
+	cubo_init(&s, &a);
+	a.now = 100000;
+	a.delivered = 800;
+	cubo_on_ack(&s, &a, &o);
+	s.phase = CRUISE;
+	s.since = a.now;
+	/* 45s 后 RTT 切到 140ms：首次 REF_RTT 采到第 1 个样本后回 CRUISE，进入 10s 冷却。 */
+	a.now = 45200000;
+	a.rtt = 140000;
+	a.srtt = 140000;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == REF_RTT);
+	a.now += 10000;
+	a.inflight = 100;
+	a.cwnd = o.cwnd;
+	a.delivered += 40;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == CRUISE && s.samples == 1 && s.rtt == 100000);
+	/* 紧接着的密集 ACK 不得立刻重入 REF_RTT。 */
+	a.now += 5000;
+	a.cwnd = o.cwnd;
+	a.delivered += 40;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == CRUISE);
+	/* 经过两次 10s 冷却与高负载清 LOW 后，第 3 次样本将基线 RTT 上调至 140ms。 */
+	for (int round = 0; round < 2; round++) {
+		a.now += 10000000;
+		a.inflight = 1600;
+		a.cwnd = 3200;
+		a.delivered += 40;
+		cubo_on_ack(&s, &a, &o);
+		assert(s.phase == REF_RTT);
+		a.now += 10000;
+		a.inflight = 100;
+		a.cwnd = o.cwnd;
+		a.delivered += 40;
+		cubo_on_ack(&s, &a, &o);
+		assert(s.phase == CRUISE);
+	}
+	assert(s.rtt == 140000);
+	/* 持续排队导致 REF_RTT 超时无样本时，退回 45s 冷却不得紧接着重入。 */
+	a.now += 45100000;
+	a.rtt = 200000;
+	a.srtt = 200000;
+	a.inflight = 1600;
+	a.cwnd = 3200;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == REF_RTT);
+	a.now += 400000; /* > max(150ms, 2.5*140ms) */
+	a.inflight = 1600;
+	a.cwnd = o.cwnd;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == CRUISE && s.rtt == 140000);
+	a.now += 10000;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.phase == CRUISE);
+}
+
+/* cubo_on_tx_start() 仅在已建链后触发一次 idle_restart，保护 RTT/带宽并不影响新建连接。 */
+static void tx_start_idle(void)
+{
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .rtt = 100000, .srtt = 100000, .mss = 1250,
+		.acked = 800, .sample = 800, .ack_span = 100000, .cwnd = 100,
+	};
+	cubo_init(&s, &a);
+	cubo_on_tx_start(&s);
+	assert(!s.idle);
+	a.now = 100000;
+	a.delivered = 800;
+	cubo_on_ack(&s, &a, &o);
+	assert(s.rtt == 100000 && o.bandwidth == 156250);
+	cubo_on_tx_start(&s);
+	assert(s.idle);
+	a.now += 500000;
+	a.rtt = 50000;
+	a.cwnd = 50;
+	cubo_on_ack(&s, &a, &o);
+	assert(!s.idle && s.rtt == 100000 && o.cwnd == 50 && o.pacing_rate == 10000000);
 }
 
 static void limited_feedback(void)
@@ -65,6 +213,9 @@ int main(void)
 {
 	early_brake(FAST_START);
 	early_brake(ACTIVE_PROBE);
+	brake_guards();
+	ref_rtt_cooldown();
+	tx_start_idle();
 	limited_feedback();
 	struct cubo_state s;
 	struct cubo_output o;

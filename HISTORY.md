@@ -1,3 +1,9 @@
+## 2026-12-26 18:04:00 UTC+0800
+
+> 复查 Linux 7.1+ `tcp_congestion_ops` 的空闲重启回调 ABI
+
+Linux 7.1+ 将 `CA_EVENT_TX_START` 从通用 `.cwnd_event(sk, ev)` 拆分为独立回调 `void (*cwnd_event_tx_start)(struct sock *sk)`，且 `tcp_ca_event()` 在 `event == CA_EVENT_TX_START` 时会直接调用 `cwnd_event_tx_start` 并 `return`，不再落回 `.cwnd_event`。适配层必须按 `Kbuild` 探测出的 `CUBO_HAVE_CWND_EVENT_TX_START` 分别挂载 `.cwnd_event_tx_start`（7.1+）与 `.cwnd_event`（≤ 7.0），否则在 7.1+ 上 `idle_restart` 不会触发。
+
 ## 2026-12-23 13:34:07 UTC+0800
 
 > 排查 96→260 Mbps 固定 RTT 下的 37.21% 重传

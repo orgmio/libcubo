@@ -2,6 +2,8 @@
 
 `libcubo` 是 `cubo` 拥塞控制算法的 C 语言 Linux 内核态模块实现。
 
+按理来讲支持Linux6及以上，但实际只在Linux7测试过。
+
 ## 🚀 快速开始
 
 转到[安装教程](https://github.com/orgmio/libcubo/tree/main/docs/INSTALL.md)以获取详细信息。

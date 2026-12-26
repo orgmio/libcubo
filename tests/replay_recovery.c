@@ -101,7 +101,41 @@ static void flat_rtt_overflow(void)
 		tick();
 		assert(s.phase == FAST_START && o.compensated);
 	}
-	puts("PASS flat RTT overflow, missing sample_lost, loss and flight boundaries");
+	/* Multi-ACK flat-RTT overflow at round boundary must reject compensation
+	 * and trigger light drain without falsely marking RANDOM. */
+	reset();
+	tick(); /* Establish s.bw before entering ACTIVE_PROBE */
+	s.phase = ACTIVE_PROBE;
+	s.step = 3;
+	s.since = a.now;
+	pack(s.baseline, o.bandwidth);
+	cubo_u32 start_deliv = a.delivered;
+	for (unsigned k = 0; k < 20; ++k) {
+		a.now += 5000;
+		a.acked = 50;
+		a.sample = 1000;
+		a.lost = 12;
+		a.sample_lost = 0;
+		a.inflight = 1250;
+		a.pacing_rate = 25000000;
+		a.prior = start_deliv - 1;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	}
+	/* Boundary ACK closes the 20-ACK round (1000 delivered, 240 lost, flat RTT). */
+	a.now += 5000;
+	a.acked = 50;
+	a.sample = 1000;
+	a.lost = 12;
+	a.sample_lost = 0;
+	a.inflight = 1250;
+	a.prior = start_deliv;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	assert(!o.compensated && s.phase == DRAIN && s.step == 1 && !(s.feedback & 8));
+	assert(o.bandwidth == 195312 && o.pacing_rate == 195312ULL * 60);
+
+	puts("PASS flat RTT overflow, multi-ACK boundary, missing sample_lost, loss and flight boundaries");
 }
 
 static void physical_delivery(void)
@@ -159,6 +193,31 @@ static void physical_delivery(void)
 		tick();
 		assert(!unpack(s.suspect) && o.bandwidth == 156250);
 	}
+	/* Partial-round SACK (delivered < 8) must not blow up probe_gain,
+	 * and extreme loss must cap dynamic gain at 3.50x (896/256). */
+	reset();
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.step = 1;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.now += 100000;
+	a.prior = a.delivered;
+	a.acked = a.sample = 1;
+	a.lost = 20;
+	a.sample_lost = 0;
+	a.delivered += 1;
+	a.ca = CUBO_RECOVERY;
+	cubo_on_ack(&s, &a, &o);
+	assert(o.pacing_rate == 156250ULL * 320 / 4);
+	a.now += 5000;
+	a.acked = a.sample = 7;
+	a.lost = 180;
+	a.prior = a.delivered - 1;
+	a.delivered += 7;
+	cubo_on_ack(&s, &a, &o);
+	assert(o.pacing_rate == 156250ULL * 896 / 4);
+
 	puts("PASS low-RTT loss, physical rate cap, dynamic gain, queue-only reset");
 }
 
@@ -476,7 +535,13 @@ int main(void)
 	a.lost = 40;
 	tick();
 	tick();
-	assert(o.compensated && o.pacing_rate == 164062ULL * 896 / 4 && !o.reduced);
+	/* Zero delivery growth (raw == B) in CUBO_RECOVERY must not inflate B. */
+	assert(!o.compensated && o.bandwidth == 156250 &&
+	       o.pacing_rate == 156250ULL * 896 / 4 && !o.reduced);
+	/* Genuine delivery growth above B with low-RTT loss is compensated. */
+	a.sample = a.acked = 840;
+	tick();
+	assert(o.compensated && o.bandwidth > 156250 && !o.reduced);
 	a.ca = CUBO_LOSS;
 	tick();
 	assert(o.reduced);
@@ -497,6 +562,67 @@ int main(void)
 	a.inflight = 0;
 	tick();
 	assert(s.rtt == 100000);
+	/* Multi-ACK deep-queue downgrade: DRAIN sets ECHO mid-round on every
+	 * 150ms queued round, but sustained HIGH + p < 0.7 B must still confirm
+	 * 2-round downgrade instead of wiping suspect forever. */
+	reset();
+	tick();
+	s.phase = CRUISE;
+	a.ca = CUBO_RECOVERY;
+	a.rtt = 150000;
+	a.srtt = 150000;
+	a.ack_span = 150000;
+	for (int round = 0; round < 3; ++round) {
+		cubo_u32 rstart = a.delivered;
+		for (int k = 0; k < 10; ++k) {
+			a.now += 15000;
+			a.acked = 45;
+			a.sample = 450; /* 37.5 Mbps < 0.7 * 80 Mbps */
+			a.lost = 30;    /* > 15% SEVERE -> enters DRAIN mid-round */
+			a.sample_lost = 0;
+			a.inflight = 900;
+			a.pacing_rate = o.pacing_rate;
+			a.prior = k == 0 ? rstart : rstart - 1;
+			a.delivered += a.acked;
+			cubo_on_ack(&s, &a, &o);
+		}
+	}
+	assert(s.bw < 100000 && s.phase == CRUISE);
+
+	/* CRUISE persistent queueing (PERSIST) must trigger gentle DRAIN after 2R. */
+	reset();
+	tick();
+	s.phase = CRUISE;
+	s.backoff = 3;
+	s.since = a.now;
+	a.rtt = 140000;
+	a.srtt = 140000;
+	a.acked = a.sample = 800;
+	a.lost = 0;
+	tick(); /* finishes prior clean round; samples high round 1 */
+	tick(); /* finishes high round 1 (HIGH); samples high round 2 */
+	tick(); /* finishes high round 2 (PERSIST) at t = 3R >= 2R -> gentle DRAIN */
+	assert(s.phase == DRAIN && !(s.flags & 128)); /* gentle non-slow drain */
+
+	/* Early-round partial ACK (delivered < 16) with sample_lost == 0 must not
+	 * extrapolate a 200% loss-ratio spike onto a full-RTT sample. */
+	reset();
+	tick();
+	s.phase = ACTIVE_PROBE;
+	s.step = 2;
+	s.since = a.now;
+	pack(s.baseline, s.bw);
+	a.now += 10000;
+	a.prior = a.delivered;
+	a.acked = 1;
+	a.lost = 2;
+	a.sample = 820; /* slight > B burst on ACK #1 of new round */
+	a.sample_lost = 0;
+	a.pacing_rate = 20000000;
+	a.delivered += 1;
+	cubo_on_ack(&s, &a, &o);
+	assert(!o.compensated && o.bandwidth == 160156);
+
 	puts("PASS soft cap, RTT refresh, jitter, duplicate ACK, recovery, ECN, two-round "
 	     "drop, idle, limited");
 }

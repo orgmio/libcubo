@@ -41,12 +41,13 @@ struct cubo_state {
 	cubo_u16 delivered, lost, high, measured;
 	cubo_u8 peak[3], baseline[3], suspect[3], raw_peak[3], raw_base[3];
 	cubo_u8 phase : 3, step : 3, streak : 2;
-	cubo_u8 index : 4, stall : 3, shallow : 1;
+	cubo_u8 index : 4, stall : 2, idle : 1, shallow : 1;
 	cubo_u8 samples : 6, backoff : 2;
 	cubo_u8 flags, feedback;
 };
 _Static_assert(sizeof(struct cubo_state) <= 104, "Cubo private state too large");
 
 void cubo_init(struct cubo_state *, const struct cubo_input *);
+void cubo_on_tx_start(struct cubo_state *);
 void cubo_on_ack(struct cubo_state *, const struct cubo_input *, struct cubo_output *);
 #endif
