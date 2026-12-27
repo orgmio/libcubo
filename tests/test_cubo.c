@@ -348,11 +348,163 @@ static void limited_feedback(void)
 	assert(!s.sampling && !s.excess);
 }
 
+static void jitter_startup_and_probe(void)
+{
+	/* Dense-ACK 1 ms closed-loop FIFO check:
+	 * 1) 30-40 ms jitter + 1-2% loss at 300 Mbps / 115 ms must not abort
+	 *    FAST_START at 2-12 Mbps and must ramp near full link rate.
+	 * 2) 0 ms jitter control must keep peak queue bounded. */
+	static const struct {
+		unsigned mbps, base_ms, jitter_ms, loss_pct;
+		double min_fs_mbps, min_avg_mbps, max_peak_q_ms;
+	} cases[] = {
+		{300, 115,  0, 0, 200.0, 250.0, 120.0},
+		{300, 115, 30, 1, 200.0, 220.0, 210.0},
+		{300, 115, 40, 2, 200.0, 200.0, 210.0},
+	};
+	enum { RING_SZ = 1 << 16, RING_MASK = RING_SZ - 1 };
+	static struct {
+		cubo_u64 ack_us;
+		cubo_u32 rtt_us, sent_deliv, sent_us;
+		cubo_u8 lost;
+	} ring[RING_SZ];
+
+	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		struct cubo_state s;
+		struct cubo_input a = {.mss = 1250, .cwnd = 32};
+		struct cubo_output o = {0};
+		cubo_init(&s, &a);
+		cubo_u32 head = 0, tail = 0, seed = 123456789U;
+		cubo_u64 pace_credit = 0;
+		cubo_u64 pacing_rate = (cubo_u64)a.mss * a.cwnd * 1000000ULL /
+				       (cases[c].base_ms * 1000ULL) * 896ULL / 256ULL;
+		double q_pkts = 0.0, cap_per_ms = cases[c].mbps / 10.0;
+		cubo_u32 inflight = 0, delivered = 0, srtt_us = 0, total_acked = 0;
+		cubo_u32 peak_q_us = 0;
+		double fs_exit_mbps = 0.0;
+		int in_fs = 1;
+
+		for (unsigned ms = 0; ms < 6000; ms++) {
+			cubo_u64 now_us = (cubo_u64)ms * 1000ULL;
+			unsigned acked_now = 0, lost_now = 0;
+			cubo_u32 rtt_now = 0, prior_deliv = delivered, sample_pkts = 0, span = 0;
+			while (head != tail && ring[head & RING_MASK].ack_us <= now_us) {
+				unsigned idx = head++ & RING_MASK;
+				if (inflight)
+					inflight--;
+				if (ring[idx].lost) {
+					lost_now++;
+				} else {
+					acked_now++;
+					total_acked++;
+					delivered++;
+					rtt_now = ring[idx].rtt_us;
+					prior_deliv = ring[idx].sent_deliv;
+					sample_pkts = delivered - prior_deliv;
+					span = (cubo_u32)(now_us - ring[idx].sent_us);
+				}
+			}
+			if (acked_now || lost_now) {
+				if (rtt_now)
+					srtt_us = srtt_us ? (7 * srtt_us + rtt_now) / 8 : rtt_now;
+				a.now = (cubo_u32)now_us;
+				a.rtt = rtt_now;
+				a.srtt = srtt_us;
+				a.delivered = delivered;
+				a.prior = prior_deliv;
+				a.acked = acked_now;
+				a.lost = lost_now;
+				a.sample = sample_pkts;
+				a.ack_span = a.send_span = span;
+				a.sample_lost = 0;
+				a.inflight = inflight;
+				a.pacing_rate = pacing_rate;
+				a.ca = lost_now ? CUBO_RECOVERY : CUBO_OPEN;
+				cubo_on_ack(&s, &a, &o);
+				a.cwnd = o.cwnd;
+				if (o.pacing_rate)
+					pacing_rate = o.pacing_rate;
+				if (in_fs && s.phase != FAST_START) {
+					in_fs = 0;
+					fs_exit_mbps = o.bandwidth * 0.000512;
+				}
+			}
+			q_pkts = q_pkts > cap_per_ms ? q_pkts - cap_per_ms : 0.0;
+			pace_credit += pacing_rate / 1000ULL;
+			if (pace_credit > (cubo_u64)a.mss * 64)
+				pace_credit = (cubo_u64)a.mss * 64;
+			unsigned to_send = (unsigned)(pace_credit / a.mss);
+			if (inflight >= a.cwnd)
+				to_send = 0;
+			else if (to_send > a.cwnd - inflight)
+				to_send = a.cwnd - inflight;
+			pace_credit -= (cubo_u64)to_send * a.mss;
+			for (unsigned i = 0; i < to_send; i++) {
+				inflight++;
+				int drop = q_pkts + 1.0 > 6000.0;
+				if (!drop)
+					q_pkts += 1.0;
+				cubo_u32 q_us = (cubo_u32)(q_pkts / cap_per_ms * 1000.0);
+				if (q_us > peak_q_us)
+					peak_q_us = q_us;
+				seed = 1664525U * seed + 1013904223U;
+				cubo_u32 j_us = cases[c].jitter_ms ?
+						((seed >> 16) % (cases[c].jitter_ms * 1000U + 1U)) : 0;
+				seed = 1664525U * seed + 1013904223U;
+				if (cases[c].loss_pct && ((seed >> 16) % 100U < cases[c].loss_pct))
+					drop = 1;
+				cubo_u32 rtt_us = cases[c].base_ms * 1000U + q_us + j_us;
+				unsigned idx = tail++ & RING_MASK;
+				ring[idx].ack_us = now_us + rtt_us;
+				ring[idx].rtt_us = rtt_us;
+				ring[idx].sent_deliv = delivered;
+				ring[idx].sent_us = (cubo_u32)now_us;
+				ring[idx].lost = (cubo_u8)drop;
+			}
+		}
+		double avg_mbps = total_acked * 10.0 / 6000.0;
+		assert(!in_fs && fs_exit_mbps >= cases[c].min_fs_mbps);
+		assert(avg_mbps >= cases[c].min_avg_mbps);
+		assert(peak_q_us / 1000.0 <= cases[c].max_peak_q_ms);
+	}
+
+	/* ACTIVE_PROBE hitting brake() must step down by 1 rather than resetting to 0. */
+	struct cubo_state s;
+	struct cubo_output o = {0};
+	struct cubo_input a = {
+		.now = 0, .delivered = 0, .prior = 0, .acked = 320, .sample = 5120,
+		.mss = 1250, .rtt = 160000, .srtt = 160000, .ack_span = 160000,
+		.cwnd = 8000, .inflight = 2048, .pacing_rate = 60000000,
+	};
+	cubo_init(&s, &a);
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	a.now += 10000;
+	a.prior = a.delivered;
+	a.delivered += a.acked;
+	cubo_on_ack(&s, &a, &o);
+	s.phase = ACTIVE_PROBE;
+	s.step = 2;
+	s.since = a.now - a.rtt * 3 / 4;
+	s.sampling = s.windows = s.excess = s.queued = 0;
+	s.baseline[0] = s.bw;
+	s.baseline[1] = s.bw >> 8;
+	s.baseline[2] = s.bw >> 16;
+	for (unsigned i = 0; i < 11; i++) {
+		a.now += 10000;
+		a.rtt = i >= 9 ? 165000 : 160000;
+		a.delivered += a.acked;
+		cubo_on_ack(&s, &a, &o);
+	}
+	assert(s.phase == DRAIN && s.step == 1);
+}
+
 int main(void)
 {
 	early_brake(FAST_START);
 	early_brake(ACTIVE_PROBE);
 	brake_guards();
+	jitter_startup_and_probe();
 	measure_full_load_guard();
 	loss_undo_hooks();
 	long_conn_wrap_and_u16_scale();

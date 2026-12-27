@@ -106,6 +106,17 @@ static int measure(struct cubo_state *s, const struct cubo_input *a)
 	int low = a->inflight <= thresh ||
 		  (s->phase == REF_RTT && a->inflight <= larger(16, a->cwnd));
 	u32 r = a->rtt;
+	if (r && a->srtt && s->rtt && !a->idle_restart &&
+	    s->phase != DRAIN && s->phase != REF_RTT) {
+		u32 j = (u32)s->jitter * 500U;
+		if (r < a->srtt) {
+			u32 dev = a->srtt - r;
+			j = dev > j ? (j + dev) / 2 : (15 * j + dev) / 16;
+		} else if (r <= s->rtt + larger(2000, s->rtt / 40)) {
+			j = 15 * j / 16;
+		}
+		s->jitter = smaller(255, (j + 250) / 500);
+	}
 	if (!low)
 		s->flags &= ~LOW;
 	if (a->lost) {
@@ -118,16 +129,17 @@ static int measure(struct cubo_state *s, const struct cubo_input *a)
 		if (!low || (s->flags & LOW))
 			return 0;
 		s->flags |= LOW;
-		u64 lo = smaller(r, s->candidate), hi = larger(r, s->candidate);
+		u32 cand = load(s->candidate);
+		u64 lo = smaller(r, cand), hi = larger(r, cand);
 		if (!s->samples || hi * 100 > lo * 105 ||
-		    (s->samples >= 2 && (u64)s->candidate * (998 + s->samples) > lo * 1050)) {
+		    (s->samples >= 2 && (u64)cand * (998 + s->samples) > lo * 1050)) {
 			s->samples = 1;
-			s->candidate = r;
+			store(s->candidate, r);
 			return 0;
 		}
 		if (s->samples == 1) {
 			s->samples = 2 + ((hi - lo) * 1000 + lo - 1) / lo;
-			s->candidate = lo;
+			store(s->candidate, lo);
 			return 0;
 		}
 		r = lo;
@@ -372,7 +384,8 @@ static int brake(struct cubo_state *s, const struct cubo_input *a)
 	}
 	/* 将排队起点编码为本采样窗内的 1/16 RTT 刻度，向上取整。 */
 	u32 unit = larger(1, base / 16);
-	int rising = a->rtt >= base + larger(2000, base / 40);
+	u64 j_pad = smaller(3ULL * (u64)s->jitter * 500ULL, larger(40000, base / 2));
+	int rising = a->rtt >= base + larger(2000, base / 40) + j_pad;
 	int sustained = rising && s->queued && span >= (s->queue_tick + 1U) * unit;
 	int signal = rising && s->queued;
 	if (rising && !s->queued)
@@ -389,7 +402,8 @@ static int brake(struct cubo_state *s, const struct cubo_input *a)
 			return 0;
 		}
 		store(s->delivery, v);
-		if (a->pacing_rate > (u64)v * 64 * (100 + EXCESS_PERCENT) / 100)
+		int stagnant = !s->jitter || !prev || 100ULL * v < 105ULL * prev;
+		if (stagnant && a->pacing_rate > (u64)v * 64 * (100 + EXCESS_PERCENT) / 100)
 			s->excess = smaller(EXCESS_WINDOWS, s->excess + 1);
 		else
 			s->excess = 0;
@@ -541,7 +555,8 @@ static void decide(struct cubo_state *s, const struct cubo_input *a, int boundar
 			break;
 		}
 		if (4 * t >= 3 * r && brake(s, a)) {
-			s->step = 0;
+			if (s->step > 0)
+				s->step--;
 			light_drain(s, now);
 			break;
 		}
