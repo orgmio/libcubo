@@ -14,7 +14,7 @@
 
 可以询问AI也可以提交issue，出错时强行继续下一步可能会损坏内核。
 
-### 准备依赖并获取源码
+## 准备依赖并获取源码
 
 ```bash
 apt-get update
@@ -27,36 +27,26 @@ cd libcubo
 
 ### 作为dkms安装
 
-一般来讲，作为dkms安装可以在内核更改时自动将模块重编译并安装，非常的省心。
+一般来讲，作为dkms安装可以在内核更改时自动将模块重编译并安装，非常的省心，所以本项目默认使用dkms。
 
-但需注意，新内核也要有对应的头文件。以下命令默认您已进入源码目录，并使用root执行。
+以下命令默认您已进入源码目录，并使用root执行。
 
 ```bash
 apt-get install -y dkms
 make dkms-install
-```
 
-检查状态并加载模块。
-
-```bash
 uname -r
 dkms status
-# 应该可以看到libcubo，且对应上方内核版本的状态为installed。
-# 只有added或built表示还未安装完成，不要继续下一步。
+
 modprobe tcp_cubo
 cat /sys/module/tcp_cubo/version
-```
-
-可以看到版本号就表示模块已加载，再按下方“[加载和启用](#加载和启用)”设置流控。
-
-如果希望重启后自动加载，在使用systemd的系统上执行以下命令，并完成下方的永久启用配置。
-
-```bash
+# 应该可以看到libcubo，且对应上方内核版本的状态为installed。
+# 只有added或built表示还未安装完成，不要继续下一步。
 mkdir -p /etc/modules-load.d
 printf '%s\n' tcp_cubo > /etc/modules-load.d/tcp_cubo.conf
 ```
 
-#### 更新dkms安装
+### 更新dkms安装
 
 在原来的源码目录执行。如果自己改过代码，先保存修改再拉取。
 
@@ -65,39 +55,17 @@ git pull --ff-only
 make dkms-install
 ```
 
-同版本也可以重新安装，不需要先卸载dkms。但安装成功只表示磁盘上的模块已更新，正在运行的仍可能是旧版。
+安装新版完毕后直接重启系统就可以应用了。
 
-完成开机加载和永久启用配置后，可以在方便的时候重启VPS让新版生效。如果不希望重启，可以先切换默认流控，再卸载旧模块。
+### 移除旧版本
 
-```bash
-sysctl -w net.ipv4.tcp_congestion_control=cubic
-modprobe -r tcp_cubo
-```
+更新几次之后，`dkms status`里面可能会留下好几个旧版本。
 
-如提示模块正在使用，说明还有连接没有结束，当前SSH连接也可能在其中。
-
-此时建议直接固化cubo，详见[加载和启用](#加载和启用)，然后重启系统。
-
-确认卸载成功之后再执行：
+它们不会同时运行，但如果已经不需要回退，可以清理掉。
 
 ```bash
-modprobe tcp_cubo
-sysctl -w net.ipv4.tcp_congestion_control=cubo
-cat /sys/module/tcp_cubo/version
-```
-
-如版本号没有变化，也需要重载或重启才会使用新代码，不能只看版本号判断更新是否生效。
-
-#### 移除旧版本
-
-更新几次之后，`dkms status`里面可能会留下好几个旧版本。它们不会同时运行，但如果已经不需要回退，可以清理掉。
-
-先确认当前运行的版本，以及当前内核已安装的版本。
-
-```bash
-uname -r
-cat /sys/module/tcp_cubo/version
-dkms status
+cat /sys/module/tcp_cubo/version #当前运行的
+dkms status #所有已安装的
 ```
 
 比如当前已经运行`0.2.1`，且对应内核的`0.2.1`显示为`installed`，就可以移除不再需要的`0.2.0`。
@@ -107,20 +75,18 @@ dkms remove -m libcubo -v 0.2.0 --all
 dkms status
 ```
 
-将`0.2.0`换成您实际需要删除的旧版本。`--all`会移除这个版本在所有内核下的DKMS记录和构建、安装产物，如果还要启动其他内核，先确认那个内核也有需要保留的版本。
+将`0.2.0`换成您实际需要删除的旧版本。`--all`会移除这个版本在所有内核下的DKMS记录和构建、安装产物。
 
 如果旧版本太多也可以批量清理，下方假设您装有0.1.5～0.1.9的多个版本。
 
 ```bash
-for version in 0.1.3 0.1.5 0.1.6 0.1.7 0.1.8 0.1.9 0.1.10 0.2.0; do
+for version in 0.1.5 0.1.6 0.1.7 0.1.8 0.1.9; do
     dkms remove -m libcubo -v "$version" --all || break
 done
 dkms status
 ```
 
-清理成功后，被移除的版本应该不再出现在输出中。若提示某个版本不存在，停下来核对剩余列表再执行即可。
-
-这里清理的是旧版本，它移除的是当前Makefile里指定的版本。
+清理成功后，被移除的版本应该不再出现在输出中。
 
 ### 作为内核模块安装
 
@@ -162,5 +128,4 @@ net.ipv4.tcp_congestion_control=cubo
 net.core.default_qdisc=fq
 EOF
 sysctl -p /etc/sysctl.d/99-cubo.conf
-# 应该可以在上方命令的输出中看到cat下方的键值对。
 ```

@@ -386,6 +386,12 @@ static int brake(struct cubo_state *s, const struct cubo_input *a)
 	u32 unit = larger(1, base / 16);
 	u64 j_pad = smaller(3ULL * (u64)s->jitter * 500ULL, larger(40000, base / 2));
 	int rising = a->rtt >= base + larger(2000, base / 40) + j_pad;
+	/* A path delay step can outlast R/16. On small startup flights,
+	 * require RTT to still lead SRTT unless the queue is already deep. */
+	if (s->phase == FAST_START && a->inflight < RAMP_FLIGHT && a->srtt &&
+	    a->rtt < base + base / 3)
+		rising = rising && a->inflight >= 128 &&
+			 a->rtt >= (u64)a->srtt + larger(1, base / 400);
 	int sustained = rising && s->queued && span >= (s->queue_tick + 1U) * unit;
 	int signal = rising && s->queued;
 	if (rising && !s->queued)

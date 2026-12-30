@@ -355,12 +355,16 @@ static void jitter_startup_and_probe(void)
 	 *    FAST_START at 2-12 Mbps and must ramp near full link rate.
 	 * 2) 0 ms jitter control must keep peak queue bounded. */
 	static const struct {
-		unsigned mbps, base_ms, jitter_ms, loss_pct;
+		unsigned mbps, base_ms, jitter_ms, loss_pct, step_ms;
 		double min_fs_mbps, min_avg_mbps, max_peak_q_ms;
 	} cases[] = {
-		{300, 115,  0, 0, 200.0, 250.0, 120.0},
-		{300, 115, 30, 1, 200.0, 220.0, 210.0},
-		{300, 115, 40, 2, 200.0, 200.0, 210.0},
+		{300, 115,  0, 0,  0, 200.0, 250.0, 120.0},
+		{300, 115, 30, 1,  0, 200.0, 220.0, 210.0},
+		{300, 115, 40, 2,  0, 200.0, 200.0, 210.0},
+		/* Persistent path delay after two RTTs, starting with IW10. */
+		{300, 100,  0, 0,  5, 60.0, 240.0, 120.0},
+		{300, 100,  0, 0, 12, 60.0, 240.0, 120.0},
+		{300, 100,  0, 0, 28, 60.0, 180.0, 120.0},
 	};
 	enum { RING_SZ = 1 << 16, RING_MASK = RING_SZ - 1 };
 	static struct {
@@ -371,7 +375,7 @@ static void jitter_startup_and_probe(void)
 
 	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
 		struct cubo_state s;
-		struct cubo_input a = {.mss = 1250, .cwnd = 32};
+		struct cubo_input a = {.mss = 1250, .cwnd = cases[c].step_ms ? 10 : 32};
 		struct cubo_output o = {0};
 		cubo_init(&s, &a);
 		cubo_u32 head = 0, tail = 0, seed = 123456789U;
@@ -454,6 +458,8 @@ static void jitter_startup_and_probe(void)
 				if (cases[c].loss_pct && ((seed >> 16) % 100U < cases[c].loss_pct))
 					drop = 1;
 				cubo_u32 rtt_us = cases[c].base_ms * 1000U + q_us + j_us;
+				if (ms >= 2 * cases[c].base_ms)
+					rtt_us += cases[c].step_ms * 1000U;
 				unsigned idx = tail++ & RING_MASK;
 				ring[idx].ack_us = now_us + rtt_us;
 				ring[idx].rtt_us = rtt_us;
