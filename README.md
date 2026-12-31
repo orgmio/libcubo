@@ -6,7 +6,7 @@
 
 ## 🚀 快速开始
 
-转到[安装教程](https://github.com/orgmio/libcubo/tree/main/docs/INSTALL.md)以获取详细信息。
+转到[安装教程](https://github.com/orgmio/libcubo/tree/main/docs/INSTALL&UPDATE.md)以获取详细信息。
 
 ## N 关于名称
 
